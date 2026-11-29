@@ -237,7 +237,7 @@ def show_registration_popup(popup_data):
 ⚠️ تُغلق قاعة الاجتماع تماماً بعد <b>{ROOM_LOCK_MINUTES} دقيقة</b> من بداية الجلسة.
 </div>
 <div style="font-size: 12.5px; color: #334155; margin-top: 6px; border-top: 1px dashed #93c5fd; padding-top: 6px; line-height: 1.5;">
-🌍 <b>للمقيمين خارج توقيت بغداد والرياض:</b> يُرجى معرفة الموعد المقابل لمدينتك بنفسك من خلال قائمة <b>«مواعيد الاجتماعات في المدن الأخرى»</b> في أعلى البوابة.
+🌍 <b>للمقيمين خارج توقيت بغداد والرياض:</b> يُرجى معرفة الموعد المقابل لمدينتك بنفسك من خلال قائمة <b>«التوقيت الحالي ومواعيد الاجتماعات حسب المدينة»</b> في أعلى البوابة.
 </div>
 </div>
 <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-right: 4px solid #0f172a; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px;">
@@ -716,7 +716,7 @@ st.markdown("<h2 style='text-align: center; margin-bottom: 10px;'>📖 بواب�
 
 render_compact_hero_card(sun_open_dt, sun_close_dt, wed_open_dt, wed_close_dt, next_meeting_day_name, next_meeting_open_dt, gate_status)
 
-with st.expander("🌍 مواعيد الاجتماعات في المدن الأخرى (بغداد، الرياض، دبي، القاهرة، وغيرها)", expanded=False):
+with st.expander("🌍 التوقيت الحالي ومواعيد الاجتماعات حسب المدينة", expanded=False):
     render_world_clocks_selector(sun_open_dt, sun_close_dt, wed_open_dt, wed_close_dt)
 
 # ==========================================
