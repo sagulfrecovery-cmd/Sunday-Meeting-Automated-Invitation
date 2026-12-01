@@ -17,6 +17,7 @@ import urllib.error
 MASTER_SHEET_ID = "1faXF9pNeKu5PrP7d-cwcQrBUd965tGZF3rWtO9s5eLY"
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 PORTAL_LINK = "https://sagulf-recovery-meeting-registration-and-check-in-2026.streamlit.app/"
+CONTRIBUTION_LINK = "https://sites.google.com/view/sexaholicsanonymousarabiangulf/%D8%A7%D9%84%D9%85%D8%B3%D8%A7%D9%87%D9%85%D8%A9-%D9%81%D9%8A-%D8%B2%D9%85%D8%A7%D9%84%D8%A9-%D8%A7%D9%84%D8%AE%D9%84%D9%8A%D8%AC"
 
 # --- SECRETS ---
 GCP_SA = os.environ.get("GCP_SERVICE_ACCOUNT")
@@ -66,13 +67,13 @@ def send_email(subject, html_body, to_emails):
     except Exception as e:
         print(f"❌ Failed to send email '{subject}': {e}")
 
-def send_bcc_email(subject, text_body, bcc_emails):
+def send_bcc_email(subject, body, bcc_emails, is_html=False):
     msg = MIMEMultipart('alternative')
     msg['Subject'] = subject
     msg['From'] = SENDER_EMAIL
     msg['To'] = SENDER_EMAIL
     msg['Bcc'] = ", ".join(bcc_emails)
-    msg.attach(MIMEText(text_body, 'plain', 'utf-8'))
+    msg.attach(MIMEText(body, 'html' if is_html else 'plain', 'utf-8'))
     try:
         server = smtplib.SMTP_SSL('smtp.gmail.com', 465)
         server.login(SENDER_EMAIL, APP_PASSWORD)
@@ -200,9 +201,12 @@ def run_maintenance(meetings_data):
             target_info = meetings_data[meetings_data['Target Sheet ID'] == target_id].iloc[0]
             if str(target_info.get('Meeting Day', '')).strip() == "الأربعاء":
                 continue
+            meeting_name_maint = str(target_info.get('Meeting Name', 'اجتماع غير محدد'))
+            meeting_day_maint = str(target_info.get('Meeting Day', 'الأحد')).strip()
             max_abs = int(target_info.get('Max Absences', 4))
             reg_records = reg_tab.get_all_records()
             rows_to_delete = []
+            deleted_maintenance_emails = []
             
             for i, row in enumerate(reg_records):
                 em = str(row.get('Email Address', row.get('Email', ''))).strip().lower()
@@ -213,10 +217,29 @@ def run_maintenance(meetings_data):
                     last_active = last_seen.get(em)
                     if not last_active or last_active < cutoff_date_90:
                         rows_to_delete.append(i + 2)
+                        if '@' in em:
+                            deleted_maintenance_emails.append(em)
                         
             for row_num in sorted(list(set(rows_to_delete)), reverse=True):
                 reg_tab.delete_rows(row_num)
                 time.sleep(1.5)
+
+            if deleted_maintenance_emails:
+                unique_deleted = sorted(list(set(deleted_maintenance_emails)))
+                maint_subject = "تنبيه بخصوص حذف السجل - زمالة الخليج"
+                maint_body = f"نظراً لاستمرار الغياب والانقطاع لمدة 90 يوماً، تم حذف إيميلك من سجلات اجتماع {meeting_day_maint}. يمكنك العودة واستلام الدعوات مجدداً في أي وقت عن طريق إعادة التسجيل في اجتماع الخليج من خلال بوابة الخليج: {PORTAL_LINK}"
+                for i in range(0, len(unique_deleted), 45):
+                    batch = unique_deleted[i:i+45]
+                    send_bcc_email(maint_subject, maint_body, batch)
+                    time.sleep(3)
+
+                deleted_list_html = "".join([f"<li>{e}</li>" for e in unique_deleted])
+                maint_admin_body = f"""<div dir="rtl" style="font-family: Arial; font-size: 15px; line-height: 1.6;">
+                    <h3>🗑️ تقرير الصيانة التلقائية ({meeting_name_maint})</h3>
+                    <p>تم حذف الأعضاء التالية إيميلاتهم بسبب الانقطاع لمدة 90 يوماً وإرسال إشعار لهم مع رابط البوابة ({len(unique_deleted)}):</p>
+                    <ul>{deleted_list_html}</ul>
+                </div>"""
+                send_email(f"🗑️ تقرير الصيانة (حذف بعد 90 يوماً): {meeting_name_maint} - {today_str}", maint_admin_body, ADMIN_EMAILS)
                 
         except Exception as e:
             print(f"Maintenance Error on {target_id_str}: {e}")
@@ -375,13 +398,13 @@ def run_robot():
                 send_email(f"📊 تقرير دعوات: {meeting_name_master} - {today_str}", admin_body, ADMIN_EMAILS)
 
     # ==========================================
-    # 2. ABSENCE TRACKING (YESTERDAY)
+    # 2. ABSENCE TRACKING & CONTRIBUTION (YESTERDAY)
     # ==========================================
     yesterday_meetings = meetings_data[meetings_data['Meeting Day'] == yesterday_name]
     
     if not yesterday_meetings.empty:
         action_taken = True
-        print(f"📅 Today: Tracking absences for yesterday ({yesterday_name}).")
+        print(f"📅 Today: Tracking attendance & absences for yesterday ({yesterday_name}).")
         
         for _, meeting_info in yesterday_meetings.iterrows():
             meeting_name_master = str(meeting_info.get('Meeting Name', 'اجتماع غير محدد'))
@@ -421,10 +444,12 @@ def run_robot():
                     raw_attendees = check_in_df[check_in_df['Timestamp'].astype(str).str.contains(yesterday_date_str, na=False)][email_col]
                     yesterday_attendees = set(raw_attendees.str.lower().str.strip().tolist())
 
+            valid_attendees = sorted([e for e in yesterday_attendees if e and e != 'nan' and '@' in e])
+
             abs_col_name = 'Absences' if 'Absences' in reg_df.columns else 'الغيابات'
             abs_col_idx = reg_df.columns.get_loc(abs_col_name) + 1
 
-            absent_yesterday, suspended_emails, deleted_wednesday_emails, wed_rows_to_delete = [], [], [], []
+            absent_yesterday, suspended_emails, newly_suspended_emails, deleted_wednesday_emails, wed_rows_to_delete = [], [], [], [], []
             num_rows = len(reg_df)
             
             if num_rows > 0:
@@ -452,6 +477,8 @@ def run_robot():
                         if yesterday_name == "الأربعاء":
                             deleted_wednesday_emails.append(email_addr)
                             wed_rows_to_delete.append(index + 2)
+                        elif current_absences < max_abs:
+                            newly_suspended_emails.append(email_addr)
 
                 reg_tab.update_cells(cells_to_update)
 
@@ -460,6 +487,33 @@ def run_robot():
                         reg_tab.delete_rows(row_num)
                         time.sleep(1.5)
 
+            # 1) إيميل الشكر وطلب المساهمة للحاضرين (بعد كل اجتماع بدون استثناء)
+            if valid_attendees:
+                contrib_subject = "شكراً لحضورك ومساهمتك في استمرار زمالة الخليج"
+                contrib_body_html = f"""<div dir="rtl" style="text-align: right; font-family: Arial; font-size: 16px; line-height: 1.8; color: #333;">
+                    <p>مرحباً،</p>
+                    <p>سعدنا بحضورك معنا في اجتماع أمس (<b>{yesterday_name}</b>)، ونتمنى لك دوام التعافي والسلامة.</p>
+                    <p>انطلاقاً من التقليد السابع (الاكتفاء الذاتي)، وبما أن اجتماعاتنا تعتمد على اشتراك مدفوع لبرنامج <b>Zoom</b>، نذكّركم بباب المساهمة الاختيارية لدعم استمرار الغرفة. ونظراً لتواجد أعضائنا في عدة دول، نعتمد حالياً على تغطية الاشتراك عبر متجر <b>Apple Store</b> من خلال شراء بطاقات <b>Apple Gift Cards (للمتجر الأمريكي - US Market)</b>.</p>
+                    <p><b>للاطلاع على تفاصيل وخطوات المساهمة:</b><br>
+                    <a href="{CONTRIBUTION_LINK}" style="color: #1565c0; font-weight: bold;">اضغط هنا لصفحة المساهمة في زمالة الخليج</a></p>
+                    <p style="color: #555; font-size: 14px;"><i>(ملاحظة: المساهمة اختيارية تماماً وحسب الاستطاعة، وحضورك معنا هو الأهم دائماً).</i></p>
+                    <p>شاكرين دعمكم الدائم،<br>نحن بالفعل نتعافى! 🙏🏼</p>
+                </div>"""
+                for i in range(0, len(valid_attendees), 45):
+                    batch = valid_attendees[i:i+45]
+                    send_bcc_email(contrib_subject, contrib_body_html, batch, is_html=True)
+                    time.sleep(3)
+
+            # 2) إيميل إيقاف الدعوات لاجتماع الأحد (مرة واحدة فقط عند بلوغ الحد الأقصى)
+            if newly_suspended_emails:
+                suspend_subject = "تنبيه بخصوص الغيابات وإيقاف الدعوات - زمالة الخليج"
+                suspend_body = f"نظراً لتجاوز الحد الأقصى للغيابات، تم إيقاف إرسال دعوات اجتماع {yesterday_name} لك مؤقتاً. لا يزال تسجيلك فعالاً؛ وللعودة واستئناف استلام الدعوات تلقائياً، يمكنك ببساطة الدخول وتسجيل حضورك في الاجتماع القادم عبر بوابة الخليج: {PORTAL_LINK}\n(علماً بأن الحساب يُحذف تلقائياً في حال استمرار الانقطاع لمدة 90 يوماً)."
+                for i in range(0, len(newly_suspended_emails), 45):
+                    batch = newly_suspended_emails[i:i+45]
+                    send_bcc_email(suspend_subject, suspend_body, batch)
+                    time.sleep(3)
+
+            # 3) إيميل الحذف الفوري لاجتماع الأربعاء
             if yesterday_name == "الأربعاء" and deleted_wednesday_emails:
                 removed_subject = "تنبيه بخصوص الغيابات - زمالة الخليج"
                 removed_body = f"نظرا لتجاوز الحد الاقصى للغيابات لن يتم ارسال الدعوات لك مستقبلا وقد تم حذف ايميلك من السجلات. تستطيع استلام الدعوات عن طريق اعادة التسجيل في اجتماع الخليج من بوابة الخليج: {PORTAL_LINK}"
@@ -468,6 +522,7 @@ def run_robot():
                     send_bcc_email(removed_subject, removed_body, batch)
                     time.sleep(3)
 
+            # 4) إيميل "نفتقدك" لكلا الاجتماعين
             if absent_yesterday:
                 notice_subject = "نفتقدك في زمالة الخليج"
                 notice_body = f"مرحباً،\n\nلاحظنا عدم حضورك لاجتماعنا أمس ({yesterday_name})، ونتمنى أن تكون بخير.\nنفتقد تواجدك معنا، ونتطلع لرؤيتك في الاجتماع القادم.\n\nنحن بالفعل نتعافى!"
@@ -476,13 +531,19 @@ def run_robot():
                     send_bcc_email(notice_subject, notice_body, batch)
                     time.sleep(3)
 
-            deleted_html = f"<h4 style=\"color: #b71c1c;\">🗑️ أعضاء تم حذفهم وإرسال إشعار لهم ({len(deleted_wednesday_emails)}):</h4><ul>{html_list(deleted_wednesday_emails)}</ul>" if yesterday_name == "الأربعاء" else ""
+            # 5) تقرير المتابعة للإدارة (بدون تكرار بين المعلّقين والمحذوفين)
+            if yesterday_name == "الأربعاء":
+                status_section_html = f"<h4 style=\"color: #b71c1c;\">🗑️ أعضاء تجاوزوا الحد وتم حذفهم وإرسال إشعار لهم ({len(deleted_wednesday_emails)}):</h4><ul>{html_list(deleted_wednesday_emails)}</ul>"
+            else:
+                status_section_html = f"""<h4 style="color: #e65100;">🔕 أعضاء بلغوا الحد اليوم وتم إرسال إشعار إيقاف الدعوات لهم ({len(newly_suspended_emails)}):</h4><ul>{html_list(newly_suspended_emails)}</ul>
+                <h4 style="color: #c62828;">⛔ إجمالي الأعضاء الذين تجاوزوا الحد ومُعلقين ({len(suspended_emails)}):</h4><ul>{html_list(suspended_emails)}</ul>"""
+
             admin_body = f"""<div dir="rtl" style="font-family: Arial; font-size: 15px; line-height: 1.6;">
                 <h3>✅ تم فحص الحضور لاجتماع ({meeting_name_master}) وتحديث الشيت!</h3>
-                <h4 style="color: #1565c0;">⚠️ أعضاء حقيقيون غابوا وتم إرسال رسائل لهم ({len(absent_yesterday)}):</h4><ul>{html_list(absent_yesterday)}</ul>
-                <h4 style="color: #c62828;">⛔ أعضاء تجاوزوا الحد وأصبحوا مُعلقين ({len(suspended_emails)}):</h4><ul>{html_list(suspended_emails)}</ul>
-                {deleted_html}</div>"""
-            send_email(f"📊 تقرير غيابات: {meeting_name_master} - {yesterday_name}", admin_body, ADMIN_EMAILS)
+                <h4 style="color: #2e7d32;">💚 أعضاء حضروا وتم إرسال إيميل المساهمة لهم ({len(valid_attendees)}):</h4><ul>{html_list(valid_attendees)}</ul>
+                <h4 style="color: #1565c0;">⚠️ أعضاء حقيقيون غابوا وتم إرسال رسائل تذكير لهم ({len(absent_yesterday)}):</h4><ul>{html_list(absent_yesterday)}</ul>
+                {status_section_html}</div>"""
+            send_email(f"📊 تقرير المتابعة (الحضور والغيابات): {meeting_name_master} - {yesterday_name}", admin_body, ADMIN_EMAILS)
 
     # ==========================================
     # 3. HEARTBEAT (IDLE DAYS)
