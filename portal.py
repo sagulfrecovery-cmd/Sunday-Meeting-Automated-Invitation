@@ -163,6 +163,36 @@ st.markdown("""
         text-align: right !important;
     }
 
+    /* تلوين مستطيل حذف الحساب فقط باللون الأحمر البارز */
+    div[data-testid="stElementContainer"]:has(.delete-zone-marker) + div[data-testid="stElementContainer"] div[data-testid="stExpander"],
+    div.element-container:has(.delete-zone-marker) + div.element-container div[data-testid="stExpander"],
+    div[data-testid="stExpander"]:has(.delete-zone-inside) {
+        border: 1.5px solid #dc2626 !important;
+        border-radius: 10px !important;
+        background-color: rgba(220, 38, 38, 0.06) !important;
+        overflow: hidden !important;
+    }
+    div[data-testid="stElementContainer"]:has(.delete-zone-marker) + div[data-testid="stElementContainer"] div[data-testid="stExpander"] summary,
+    div.element-container:has(.delete-zone-marker) + div.element-container div[data-testid="stExpander"] summary,
+    div[data-testid="stExpander"]:has(.delete-zone-inside) summary {
+        background-color: rgba(220, 38, 38, 0.14) !important;
+        color: #dc2626 !important;
+        font-weight: 800 !important;
+    }
+    div[data-testid="stElementContainer"]:has(.delete-zone-marker) + div[data-testid="stElementContainer"] div[data-testid="stExpander"] summary p,
+    div.element-container:has(.delete-zone-marker) + div.element-container div[data-testid="stExpander"] summary p,
+    div[data-testid="stExpander"]:has(.delete-zone-inside) summary p {
+        color: #dc2626 !important;
+        font-weight: 800 !important;
+        font-size: 15px !important;
+    }
+    div[data-testid="stElementContainer"]:has(.delete-zone-marker) + div[data-testid="stElementContainer"] div[data-testid="stExpander"] summary svg,
+    div.element-container:has(.delete-zone-marker) + div.element-container div[data-testid="stExpander"] summary svg,
+    div[data-testid="stExpander"]:has(.delete-zone-inside) summary svg {
+        fill: #dc2626 !important;
+        color: #dc2626 !important;
+    }
+
     /* الأزرار الرئيسية */
     .stButton button[kind="primary"], .stLinkButton a {
         background-color: #16a34a !important; 
@@ -877,35 +907,106 @@ with tab_join:
                         st.link_button("🔗 اضغط هنا إذا لم يفتح Zoom تلقائياً", zoom_link, use_container_width=True)
                         st.caption("💡 ملاحظة لمستخدمي الموبايل فقط: إذا فتحت البوابة من داخل تطبيق الإيميل ولم يفتح Zoom تلقائياً، اضغط (⋮) بالأعلى واختر «فتح في المتصفح» واستخدم متصفح جوجل كروم (Chrome) حصراً.")
 
-    st.markdown("<div style='margin-top: 12px;'></div>", unsafe_allow_html=True)
-    with st.expander("📖 دليل الاستخدام والقواعد التنظيمية (اضغط للقراءة)", expanded=False):
+    # 🔴 مستطيل أحمر بارز قابل للفتح: إلغاء التسجيل ومسح الحساب
+    st.markdown("<div class='delete-zone-marker' style='margin-top: 14px;'></div>", unsafe_allow_html=True)
+    with st.expander("🗑️ إلغاء التسجيل ومسح الحساب نهائياً", expanded=False):
         st.markdown("""
-        **الإخوة والأخوات، أعضاء وضيوف زمالة الخليج، تحية طيبة وبعد..**
+        <div class="delete-zone-inside" style="background-color: #fffbeb; padding: 12px 15px; border-radius: 8px; border-right: 4px solid #f59e0b; text-align: right; margin-bottom: 14px;">
+            <div style="color: #92400e; font-size: 14px; line-height: 1.6;">
+                <b>⚠️ تنبيه:</b> استخدامك لهذا الخيار سيؤدي إلى <b>مسح بريدك الإلكتروني بشكل فوري ونهائي</b> من كافة سجلاتنا (قائمة الأربعاء وقائمة الأحد)، ولن تتمكن من دخول الاجتماعات القادمة إلا بعد إعادة التسجيل كعضو جديد.
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
         
-        لضمان بيئة آمنة للتعافي، وحرصاً منا على احترام وقت الجميع وحماية اجتماعاتنا، نضع بين أيديكم دليل استخدام "البوابة الآلية".
-        صُمم هذا النظام ليحمي خصوصيتنا التامة؛ فنحن لا نطلب ولا نحفظ أي أسماء أو بيانات شخصية، فقط **"بريدك الإلكتروني"** كمعرف وحيد لك.
+        delete_email = st.text_input("أدخل بريدك الإلكتروني المراد حذفه:", placeholder="example@email.com", key="delete_email_input").strip().lower()
+        confirm_delete = st.checkbox("أؤكد رغبتي الأكيدة في مسح بياناتي نهائياً من سجلات البوابة.", key="confirm_del_chk")
         
-        ### 📝 خطوات الدخول:
-        * **الرابط:** ادخل عبر الرابط المُرسل إلى بريدك الإلكتروني.
-        * **البريد الإلكتروني:** اكتب إيميلك المسجل لدينا بدقة.
-        * **عهد التعافي:** يُشترط قراءة التعهد بصدق نية الحضور الفعلي.
-        * **الدخول المباشر:** بعد الضغط على "تسجيل الحضور"، سيظهر لك زر أخضر ينقلك مباشرة لقاعة (Zoom).
+        overlay_placeholder = st.empty()
         
-        ### 🛑 الأمانة في الحضور (تنويه هام جداً):
-        نود التوضيح أن منصة (Zoom) تقوم تلقائياً بحفظ سجل دقيق بأسماء جميع الحاضرين ووقت دخولهم؛ لذا فإن آلية مطابقة من **"سجّل في البوابة"** مع من **"تواجد فعلياً في القاعة"** هي عملية بسيطة لدينا. نرجو الحرص على التسجيل فقط عندما تكون مستعداً للدخول الفعلي.
-        
-        ### ⏰ أوقات البوابة (الالتزام بالوقت):
-        النظام مبرمج آلياً ولا يقبل الاستثناءات *(المواعيد تظهر محولة تلقائياً لمدينتك في لوحة الأوقات بالأعلى)*:
-        * **تنبيه حازم:** تُغلق القاعة تماماً بعد 20 دقيقة من البداية. الدخول المبكر يعكس التزامنا الجاد بتعافينا.
-        
-        ### 🔄 ميزة إعادة الدخول (عند انقطاع الاتصال):
-        إذا انقطع عندك الإنترنت، افتح البوابة مرة أخرى وأدخل إيميلك. سيعرف النظام أنك "أثبت حضورك مسبقاً"، وسيعطيك الرابط فوراً.
-        
-        ### 🛠 حماية المجموعة:
-        يعمل النظام آلياً في الخلفية لحماية الزمالة عبر إيقاف الدعوات للمنقطعين ومسح الإيميلات الوهمية.
-        
-        > **وُجد هذا النظام لتطبيق المبادئ قبل الشخصيات، ولحماية قاعاتنا من أي فوضى.**
-        """)
+        if st.button("🗑️ حذف حسابي الآن", type="secondary", use_container_width=True, key="execute_delete_btn"):
+            if not delete_email:
+                st.error("يرجى إدخال البريد الإلكتروني الذي ترغب في حذفه.")
+            elif not confirm_delete:
+                st.error("يرجى تفعيل خيار التأكيد (وضع علامة صح) لتنفيذ الحذف.")
+            else:
+                overlay_placeholder.markdown("""
+                <style>
+                    .blocking-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(5px); z-index: 999999; display: flex; flex-direction: column; justify-content: center; align-items: center; direction: rtl; font-family: 'Cairo', sans-serif; }
+                    .spin-loader { border: 6px solid #334155; border-top: 6px solid #ef4444; border-radius: 50%; width: 80px; height: 80px; animation: spin 1s linear infinite; margin-bottom: 25px; box-shadow: 0 0 15px rgba(239, 68, 68, 0.4); }
+                    @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+                    .overlay-title { color: #f8fafc; font-size: 24px; font-weight: 700; margin: 0 0 10px 0; text-align: center; }
+                    .overlay-subtitle { color: #94a3b8; font-size: 16px; margin: 0; text-align: center; }
+                </style>
+                <div class="blocking-overlay">
+                    <div class="spin-loader"></div>
+                    <h2 class="overlay-title">جاري مسح بياناتك نهائياً...</h2>
+                    <p class="overlay-subtitle">⏳ يرجى عدم النقر أو إغلاق الصفحة حتى تكتمل العملية</p>
+                </div>
+                """, unsafe_allow_html=True)
+                
+                try:
+                    client = get_google_client()
+                    deleted_from_any = False
+                    
+                    try:
+                        meetings_data_del = get_meetings_data()
+                        available_meetings_del = [str(x).strip() for x in meetings_data_del['Meeting Day'].tolist()]
+                        
+                        for meeting_day in available_meetings_del:
+                            try:
+                                meeting_info_del = meetings_data_del[meetings_data_del['Meeting Day'] == meeting_day].iloc[0]
+                                target_id_del = str(meeting_info_del['Target Sheet ID']).strip()
+                                
+                                target_db_del = safe_execute(lambda tid=target_id_del: client.open_by_key(tid))
+                                reg_tab_del = safe_execute(lambda d=target_db_del: d.worksheet("Registration"))
+                                
+                                emails_col = safe_execute(lambda t=reg_tab_del: t.col_values(2))
+                                
+                                rows_to_delete = [
+                                    idx for idx, val in enumerate(emails_col[1:], start=2)
+                                    if str(val).strip().lower() == delete_email
+                                ]
+                                
+                                for row_num in reversed(rows_to_delete):
+                                    safe_execute(lambda t=reg_tab_del, r=row_num: t.delete_rows(r))
+                                    deleted_from_any = True
+
+                                if rows_to_delete and meeting_day == "الأحد":
+                                    log_sunday_self_removal(target_db_del, delete_email, baghdad_tz)
+                            except Exception:
+                                continue
+                                
+                    except Exception as loop_e:
+                        overlay_placeholder.empty()
+                        st.error(f"مشكلة أثناء قراءة السجلات: {loop_e}")
+                        
+                    if deleted_from_any:
+                        get_cached_registered_emails.clear()
+                        
+                        overlay_placeholder.markdown("""
+                        <style>
+                            .blocking-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(5px); z-index: 999999; display: flex; flex-direction: column; justify-content: center; align-items: center; direction: rtl; font-family: 'Cairo', sans-serif; }
+                            .success-icon { font-size: 80px; margin-bottom: 20px; animation: pop 0.6s cubic-bezier(0.175, 0.885, 0.32, 1.275); }
+                            @keyframes pop { 0% { transform: scale(0); } 100% { transform: scale(1); } }
+                            .overlay-title { color: #22c55e; font-size: 26px; font-weight: 700; margin: 0 0 10px 0; text-align: center; }
+                            .overlay-subtitle { color: #f8fafc; font-size: 16px; margin: 0; text-align: center; }
+                        </style>
+                        <div class="blocking-overlay">
+                            <div class="success-icon">✅</div>
+                            <h2 class="overlay-title">تمت العملية بنجاح</h2>
+                            <p class="overlay-subtitle">تم مسح بريدك الإلكتروني وإلغاء تسجيلك بالكامل.</p>
+                        </div>
+                        """, unsafe_allow_html=True)
+                        
+                        time.sleep(3.5)
+                        st.rerun()
+                    else:
+                        overlay_placeholder.empty()
+                        st.info("💡 لم نعثر على هذا البريد الإلكتروني في سجلاتنا. قد يكون غير مسجل أو تم حذفه مسبقاً.")
+                        
+                except Exception as e:
+                    overlay_placeholder.empty()
+                    st.error(f"حدث خطأ أثناء محاولة الاتصال بقاعدة البيانات: {e}")
 
 # ------------------------------------------
 # 🟢 القسم الثاني: التسجيل لاجتماع الأربعاء (المفتوح)
@@ -1147,104 +1248,34 @@ with tab_register_sunday:
                             st.error(f"خطأ أثناء إضافة البيانات: {e}")
 
 # ==========================================
-# 🔴 تذييل الصفحة: إلغاء التسجيل ومسح الحساب
+# 📖 تذييل الصفحة: دليل الاستخدام والقواعد التنظيمية
 # ==========================================
 st.markdown("---")
-with st.expander("⚙️ إلغاء التسجيل ومسح الحساب نهائياً", expanded=False):
+with st.expander("📖 دليل الاستخدام والقواعد التنظيمية (اضغط للقراءة)", expanded=False):
     st.markdown("""
-    <div style="background-color: #fffbeb; padding: 12px 15px; border-radius: 8px; border-right: 4px solid #f59e0b; text-align: right; margin-bottom: 14px;">
-        <div style="color: #92400e; font-size: 14px; line-height: 1.6;">
-            <b>⚠️ تنبيه:</b> استخدامك لهذا الخيار سيؤدي إلى <b>مسح بريدك الإلكتروني بشكل فوري ونهائي</b> من كافة سجلاتنا (قائمة الأربعاء وقائمة الأحد)، ولن تتمكن من دخول الاجتماعات القادمة إلا بعد إعادة التسجيل كعضو جديد.
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+    **الإخوة والأخوات، أعضاء وضيوف زمالة الخليج، تحية طيبة وبعد..**
     
-    delete_email = st.text_input("أدخل بريدك الإلكتروني المراد حذفه:", placeholder="example@email.com", key="delete_email_input").strip().lower()
-    confirm_delete = st.checkbox("أؤكد رغبتي الأكيدة في مسح بياناتي نهائياً من سجلات البوابة.", key="confirm_del_chk")
+    لضمان بيئة آمنة للتعافي، وحرصاً منا على احترام وقت الجميع وحماية اجتماعاتنا، نضع بين أيديكم دليل استخدام "البوابة الآلية".
+    صُمم هذا النظام ليحمي خصوصيتنا التامة؛ فنحن لا نطلب ولا نحفظ أي أسماء أو بيانات شخصية، فقط **"بريدك الإلكتروني"** كمعرف وحيد لك.
     
-    overlay_placeholder = st.empty()
+    ### 📝 خطوات الدخول:
+    * **الرابط:** ادخل عبر الرابط المُرسل إلى بريدك الإلكتروني.
+    * **البريد الإلكتروني:** اكتب إيميلك المسجل لدينا بدقة.
+    * **عهد التعافي:** يُشترط قراءة التعهد بصدق نية الحضور الفعلي.
+    * **الدخول المباشر:** بعد الضغط على "تسجيل الحضور"، سيظهر لك زر أخضر ينقلك مباشرة لقاعة (Zoom).
     
-    if st.button("🗑️ حذف حسابي الآن", type="secondary", use_container_width=True, key="execute_delete_btn"):
-        if not delete_email:
-            st.error("يرجى إدخال البريد الإلكتروني الذي ترغب في حذفه.")
-        elif not confirm_delete:
-            st.error("يرجى تفعيل خيار التأكيد (وضع علامة صح) لتنفيذ الحذف.")
-        else:
-            overlay_placeholder.markdown("""
-            <style>
-                .blocking-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(5px); z-index: 999999; display: flex; flex-direction: column; justify-content: center; align-items: center; direction: rtl; font-family: 'Cairo', sans-serif; }
-                .spin-loader { border: 6px solid #334155; border-top: 6px solid #ef4444; border-radius: 50%; width: 80px; height: 80px; animation: spin 1s linear infinite; margin-bottom: 25px; box-shadow: 0 0 15px rgba(239, 68, 68, 0.4); }
-                @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
-                .overlay-title { color: #f8fafc; font-size: 24px; font-weight: 700; margin: 0 0 10px 0; text-align: center; }
-                .overlay-subtitle { color: #94a3b8; font-size: 16px; margin: 0; text-align: center; }
-            </style>
-            <div class="blocking-overlay">
-                <div class="spin-loader"></div>
-                <h2 class="overlay-title">جاري مسح بياناتك نهائياً...</h2>
-                <p class="overlay-subtitle">⏳ يرجى عدم النقر أو إغلاق الصفحة حتى تكتمل العملية</p>
-            </div>
-            """, unsafe_allow_html=True)
-            
-            try:
-                client = get_google_client()
-                deleted_from_any = False
-                
-                try:
-                    meetings_data_del = get_meetings_data()
-                    available_meetings_del = [str(x).strip() for x in meetings_data_del['Meeting Day'].tolist()]
-                    
-                    for meeting_day in available_meetings_del:
-                        try:
-                            meeting_info_del = meetings_data_del[meetings_data_del['Meeting Day'] == meeting_day].iloc[0]
-                            target_id_del = str(meeting_info_del['Target Sheet ID']).strip()
-                            
-                            target_db_del = safe_execute(lambda tid=target_id_del: client.open_by_key(tid))
-                            reg_tab_del = safe_execute(lambda d=target_db_del: d.worksheet("Registration"))
-                            
-                            emails_col = safe_execute(lambda t=reg_tab_del: t.col_values(2))
-                            
-                            rows_to_delete = [
-                                idx for idx, val in enumerate(emails_col[1:], start=2)
-                                if str(val).strip().lower() == delete_email
-                            ]
-                            
-                            for row_num in reversed(rows_to_delete):
-                                safe_execute(lambda t=reg_tab_del, r=row_num: t.delete_rows(r))
-                                deleted_from_any = True
-
-                            if rows_to_delete and meeting_day == "الأحد":
-                                log_sunday_self_removal(target_db_del, delete_email, baghdad_tz)
-                        except Exception:
-                            continue
-                            
-                except Exception as loop_e:
-                    overlay_placeholder.empty()
-                    st.error(f"مشكلة أثناء قراءة السجلات: {loop_e}")
-                    
-                if deleted_from_any:
-                    get_cached_registered_emails.clear()
-                    
-                    overlay_placeholder.markdown("""
-                    <style>
-                        .blocking-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(5px); z-index: 999999; display: flex; flex-direction: column; justify-content: center; align-items: center; direction: rtl; font-family: 'Cairo', sans-serif; }
-                        .success-icon { font-size: 80px; margin-bottom: 20px; animation: pop 0.6s cubic-bezier(0.175, 0.885, 0.32, 1.275); }
-                        @keyframes pop { 0% { transform: scale(0); } 100% { transform: scale(1); } }
-                        .overlay-title { color: #22c55e; font-size: 26px; font-weight: 700; margin: 0 0 10px 0; text-align: center; }
-                        .overlay-subtitle { color: #f8fafc; font-size: 16px; margin: 0; text-align: center; }
-                    </style>
-                    <div class="blocking-overlay">
-                        <div class="success-icon">✅</div>
-                        <h2 class="overlay-title">تمت العملية بنجاح</h2>
-                        <p class="overlay-subtitle">تم مسح بريدك الإلكتروني وإلغاء تسجيلك بالكامل.</p>
-                    </div>
-                    """, unsafe_allow_html=True)
-                    
-                    time.sleep(3.5)
-                    st.rerun()
-                else:
-                    overlay_placeholder.empty()
-                    st.info("💡 لم نعثر على هذا البريد الإلكتروني في سجلاتنا. قد يكون غير مسجل أو تم حذفه مسبقاً.")
-                    
-            except Exception as e:
-                overlay_placeholder.empty()
-                st.error(f"حدث خطأ أثناء محاولة الاتصال بقاعدة البيانات: {e}")
+    ### 🛑 الأمانة في الحضور (تنويه هام جداً):
+    نود التوضيح أن منصة (Zoom) تقوم تلقائياً بحفظ سجل دقيق بأسماء جميع الحاضرين ووقت دخولهم؛ لذا فإن آلية مطابقة من **"سجّل في البوابة"** مع من **"تواجد فعلياً في القاعة"** هي عملية بسيطة لدينا. نرجو الحرص على التسجيل فقط عندما تكون مستعداً للدخول الفعلي.
+    
+    ### ⏰ أوقات البوابة (الالتزام بالوقت):
+    النظام مبرمج آلياً ولا يقبل الاستثناءات *(المواعيد تظهر محولة تلقائياً لمدينتك في لوحة الأوقات بالأعلى)*:
+    * **تنبيه حازم:** تُغلق القاعة تماماً بعد 20 دقيقة من البداية. الدخول المبكر يعكس التزامنا الجاد بتعافينا.
+    
+    ### 🔄 ميزة إعادة الدخول (عند انقطاع الاتصال):
+    إذا انقطع عندك الإنترنت، افتح البوابة مرة أخرى وأدخل إيميلك. سيعرف النظام أنك "أثبت حضورك مسبقاً"، وسيعطيك الرابط فوراً.
+    
+    ### 🛠 حماية المجموعة:
+    يعمل النظام آلياً في الخلفية لحماية الزمالة عبر إيقاف الدعوات للمنقطعين ومسح الإيميلات الوهمية.
+    
+    > **وُجد هذا النظام لتطبيق المبادئ قبل الشخصيات، ولحماية قاعاتنا من أي فوضى.**
+    """)
