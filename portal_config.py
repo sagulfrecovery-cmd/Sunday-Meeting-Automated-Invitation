@@ -1,0 +1,229 @@
+from datetime import datetime, time as dt_time, timedelta
+
+import pytz
+
+
+# ==========================================
+# ⚙️ CORE GOOGLE SHEETS & CACHE CONFIGURATION
+# ==========================================
+MASTER_SHEET_ID = "1faXF9pNeKu5PrP7d-cwcQrBUd965tGZF3rWtO9s5eLY"
+SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+
+BAGHDAD_TZ_NAME = "Asia/Baghdad"
+ROOM_LOCK_MINUTES = 20
+
+# Cache durations (seconds)
+TTL_MEETINGS_DATA = 3600
+TTL_REGISTERED_EMAILS = 600
+TTL_TODAYS_ATTENDEES = 60
+
+# Retry settings for Google Sheets API (429 / transient errors)
+API_MAX_RETRIES = 3
+API_BASE_DELAY_SEC = 2.0
+
+# Sunday closed-meeting eligibility rules
+SUNDAY_REQUIRED_WED_MEETINGS = 4
+SUNDAY_ELIGIBILITY_LOOKBACK_DAYS = 90
+
+# ==========================================
+# 📊 WORKSHEET NAMES & SHIFT-SAFE COLUMN ALIASES
+# ==========================================
+REGISTRATION_TAB_NAME = "Registration"
+ATTENDANCE_TAB_NAME = "Attendance"
+REMOVAL_LOG_TAB_NAME = "Removal Log"
+REMOVAL_LOG_HEADERS = ["Timestamp", "Email Address", "Source"]
+
+COLUMN_ALIASES = {
+    "email": ["Email Address", "Email", "البريد الإلكتروني", "الإيميل"],
+    "timestamp": ["Timestamp", "طابع زمني", "التاريخ"],
+}
+
+LEGAL_ADULT_PLEDGE_RECORD = "أتعهد إني بالغ قانونيا حسب قوانين بلد الإقامة"
+
+# ==========================================
+# ⏰ SINGLE SOURCE OF TRUTH: MEETING SCHEDULES (BAGHDAD TIME)
+# ==========================================
+# Python weekday(): Monday=0, Tuesday=1, Wednesday=2, ..., Sunday=6
+MEETING_SCHEDULES = {
+    "الأحد": {
+        "key": "sunday",
+        "weekday": 6,
+        "title": "اجتماع الأحد (المغلق)",
+        "day_name": "الأحد",
+        "open": (20, 45),
+        "start": (21, 0),
+        "close": (21, 20),
+        "end": (22, 30),
+        "supports_crucible": True,
+    },
+    "الأربعاء": {
+        "key": "wednesday",
+        "weekday": 2,
+        "title": "اجتماع الأربعاء (المفتوح)",
+        "day_name": "الأربعاء",
+        "open": (20, 15),
+        "start": (20, 30),
+        "close": (20, 50),
+        "end": (22, 15),
+        "supports_crucible": False,
+    },
+}
+
+# Derived convenience constants (kept synced with MEETING_SCHEDULES)
+SUN_OPEN_HOUR, SUN_OPEN_MIN = MEETING_SCHEDULES["الأحد"]["open"]
+SUN_CLOSE_HOUR, SUN_CLOSE_MIN = MEETING_SCHEDULES["الأحد"]["close"]
+SUN_END_HOUR, SUN_END_MIN = MEETING_SCHEDULES["الأحد"]["end"]
+
+WED_OPEN_HOUR, WED_OPEN_MIN = MEETING_SCHEDULES["الأربعاء"]["open"]
+WED_CLOSE_HOUR, WED_CLOSE_MIN = MEETING_SCHEDULES["الأربعاء"]["close"]
+WED_END_HOUR, WED_END_MIN = MEETING_SCHEDULES["الأربعاء"]["end"]
+
+# ==========================================
+# 🌍 ARABIC CITIES DROPDOWN DICTIONARY
+# ==========================================
+ARABIC_CITY_NAMES = {
+    "Asia/Baghdad": "بغداد (العراق)",
+    "Asia/Riyadh": "الرياض (السعودية)",
+    "Asia/Dubai": "دبي (الإمارات)",
+    "Asia/Muscat": "مسقط (عُمان)",
+    "Asia/Kuwait": "الكويت",
+    "Asia/Qatar": "الدوحة (قطر)",
+    "Asia/Bahrain": "المنامة (البحرين)",
+    "Asia/Amman": "عمّان (الأردن)",
+    "Asia/Beirut": "بيروت (لبنان)",
+    "Asia/Damascus": "دمشق (سوريا)",
+    "Asia/Gaza": "غزة (فلسطين)",
+    "Asia/Hebron": "الخليل (فلسطين)",
+    "Asia/Jerusalem": "القدس",
+    "Asia/Aden": "عدن (اليمن)",
+    "Africa/Cairo": "القاهرة (مصر)",
+    "Africa/Khartoum": "الخرطوم (السودان)",
+    "Africa/Tripoli": "طرابلس (ليبيا)",
+    "Africa/Tunis": "تونس",
+    "Africa/Algiers": "الجزائر",
+    "Africa/Casablanca": "الدار البيضاء (المغرب)",
+    "Europe/Istanbul": "إسطنبول (تركيا)",
+    "Europe/London": "لندن (بريطانيا)",
+    "Europe/Berlin": "برلين (ألمانيا)",
+    "Europe/Paris": "باريس (فرنسا)",
+    "Europe/Stockholm": "ستوكهولم (السويد)",
+    "America/New_York": "نيويورك (الساحل الشرقي لأمريكا)",
+    "America/Chicago": "شيكاغو (وسط أمريكا)",
+    "America/Los_Angeles": "لوس أنجلوس (الساحل الغربي)",
+    "America/Toronto": "تورونتو (كندا)",
+    "Australia/Sydney": "سيدني (أستراليا)",
+}
+
+
+# ==========================================
+# 🕒 SCHEDULE & DYNAMIC TIME FORMATTING HELPERS
+# ==========================================
+def get_baghdad_tz():
+    """Return the Asia/Baghdad pytz timezone object."""
+    return pytz.timezone(BAGHDAD_TZ_NAME)
+
+
+def format_arabic_12h(hour, minute):
+    """Format 24-hour (hour, minute) into Arabic 12-hour text, e.g. '8:15 مساءً'."""
+    period = "مساءً" if hour >= 12 else "صباحاً"
+    h12 = hour % 12
+    if h12 == 0:
+        h12 = 12
+    return f"{h12}:{minute:02d} {period}"
+
+
+def build_ref_time_text(meeting_day_name):
+    """
+    Dynamically generate the Baghdad/Riyadh schedule description for registration popups
+    directly from MEETING_SCHEDULES so popup text never drifts from gate hours.
+    """
+    sched = MEETING_SCHEDULES[meeting_day_name]
+    open_str = format_arabic_12h(*sched["open"])
+    close_str = format_arabic_12h(*sched["close"])
+    start_str = format_arabic_12h(*sched["start"])
+    return f"تفتح البوابة من {open_str} حتى {close_str} (يبدأ الاجتماع الساعة {start_str})"
+
+
+def get_next_meeting_window(now_baghdad, target_weekday, open_h, open_m, close_h, close_m, end_h, end_m):
+    """Return (open_dt, close_dt, end_dt) in Baghdad time for the current or next occurrence."""
+    baghdad_tz = get_baghdad_tz()
+    days_ahead = (target_weekday - now_baghdad.weekday()) % 7
+    candidate_date = now_baghdad.date() + timedelta(days=days_ahead)
+
+    end_dt = baghdad_tz.localize(datetime.combine(candidate_date, dt_time(end_h, end_m)))
+    if days_ahead == 0 and now_baghdad > end_dt:
+        candidate_date += timedelta(days=7)
+        end_dt = baghdad_tz.localize(datetime.combine(candidate_date, dt_time(end_h, end_m)))
+
+    open_dt = baghdad_tz.localize(datetime.combine(candidate_date, dt_time(open_h, open_m)))
+    close_dt = baghdad_tz.localize(datetime.combine(candidate_date, dt_time(close_h, close_m)))
+    return open_dt, close_dt, end_dt
+
+
+def get_meeting_window_by_day(now_baghdad, meeting_day_name):
+    """Return (open_dt, close_dt, end_dt) for a configured meeting day name."""
+    sched = MEETING_SCHEDULES[meeting_day_name]
+    return get_next_meeting_window(
+        now_baghdad,
+        sched["weekday"],
+        sched["open"][0],
+        sched["open"][1],
+        sched["close"][0],
+        sched["close"][1],
+        sched["end"][0],
+        sched["end"][1],
+    )
+
+
+def get_portal_time_state(now_baghdad, is_testing=False):
+    """
+    Compute all meeting windows, next upcoming meeting, and live gate status
+    ('CLOSED', 'OPEN_NEW', or 'REJOIN_ONLY') from MEETING_SCHEDULES.
+    """
+    sun_open_dt, sun_close_dt, sun_end_dt = get_meeting_window_by_day(now_baghdad, "الأحد")
+    wed_open_dt, wed_close_dt, wed_end_dt = get_meeting_window_by_day(now_baghdad, "الأربعاء")
+
+    if sun_open_dt <= wed_open_dt:
+        next_meeting_day_name = "الأحد"
+        next_meeting_open_dt = sun_open_dt
+    else:
+        next_meeting_day_name = "الأربعاء"
+        next_meeting_open_dt = wed_open_dt
+
+    weekday = now_baghdad.weekday()
+    now_time = now_baghdad.time()
+
+    gate_status = "CLOSED"
+    active_meeting_day = "الأحد" if weekday == MEETING_SCHEDULES["الأحد"]["weekday"] else "الأربعاء"
+
+    if is_testing:
+        gate_status = "OPEN_NEW"
+    else:
+        for day_name, sched in MEETING_SCHEDULES.items():
+            if weekday == sched["weekday"]:
+                open_t = dt_time(*sched["open"])
+                close_t = dt_time(*sched["close"])
+                end_t = dt_time(*sched["end"])
+                if open_t <= now_time <= close_t:
+                    gate_status = "OPEN_NEW"
+                    active_meeting_day = day_name
+                elif close_t < now_time <= end_t:
+                    gate_status = "REJOIN_ONLY"
+                    active_meeting_day = day_name
+                break
+
+    return {
+        "now": now_baghdad,
+        "today_date_str": now_baghdad.strftime("%Y-%m-%d"),
+        "weekday": weekday,
+        "gate_status": gate_status,
+        "active_meeting_day": active_meeting_day,
+        "next_meeting_day_name": next_meeting_day_name,
+        "next_meeting_open_dt": next_meeting_open_dt,
+        "sun_open_dt": sun_open_dt,
+        "sun_close_dt": sun_close_dt,
+        "sun_end_dt": sun_end_dt,
+        "wed_open_dt": wed_open_dt,
+        "wed_close_dt": wed_close_dt,
+        "wed_end_dt": wed_end_dt,
+    }
