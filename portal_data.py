@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+import math
 import time
 
 import gspread
@@ -10,7 +11,7 @@ import portal_config
 
 
 # ==========================================
-# 🛡️ RETRY & HEADER RESOLUTION HELPERS
+# 🛡️ RETRY, DATE & HEADER RESOLUTION HELPERS
 # ==========================================
 def _is_retryable_error(exc):
     """Return True only for transient rate-limit or network errors."""
@@ -49,6 +50,46 @@ def safe_execute(action_fn, max_retries=None, delay=None):
             raise
 
 
+def normalize_iso_date(value):
+    """Normalize a cell date value into 'YYYY-MM-DD' string (or '' if invalid)."""
+    if value is None:
+        return ""
+    raw = str(value).strip()
+    if not raw:
+        return ""
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        candidate = raw[:10]
+        try:
+            datetime.strptime(candidate, "%Y-%m-%d")
+            return candidate
+        except ValueError:
+            pass
+    ts = pd.to_datetime(raw, errors="coerce")
+    if pd.isna(ts):
+        return ""
+    return ts.strftime("%Y-%m-%d")
+
+
+def _parse_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    raw = str(value or "").strip().upper()
+    if raw in ("TRUE", "1", "YES", "Y", "نعم"):
+        return True
+    if raw in ("FALSE", "0", "NO", "N", "لا"):
+        return False
+    return default
+
+
+def _parse_int(value, default=0):
+    try:
+        if value is None or str(value).strip() == "":
+            return default
+        return int(float(str(value).strip()))
+    except (ValueError, TypeError):
+        return default
+
+
 def resolve_column_name(columns, alias_key):
     """Find a DataFrame column name using portal_config.COLUMN_ALIASES."""
     candidates = portal_config.COLUMN_ALIASES.get(alias_key, [])
@@ -67,6 +108,28 @@ def resolve_column_index_0based(header_row, alias_key, fallback_idx=None):
         if str(header_val).strip().lower() in candidates:
             return idx
     return fallback_idx
+
+
+def resolve_meeting_links(meeting_info):
+    """
+    Extract platform-agnostic main and parallel meeting URLs from a Master Sheet row
+    using header aliases (works with both 'Zoom Link' and 'Meeting Link').
+    """
+    if meeting_info is None:
+        return {"main_link": "", "parallel_link": ""}
+
+    def _get_by_alias(alias_key):
+        candidates = [c.strip().lower() for c in portal_config.COLUMN_ALIASES.get(alias_key, [])]
+        for col in meeting_info.index:
+            if str(col).strip().lower() in candidates:
+                val = str(meeting_info.get(col, "")).strip()
+                return "" if val.lower() == "nan" else val
+        return ""
+
+    return {
+        "main_link": _get_by_alias("meeting_link"),
+        "parallel_link": _get_by_alias("parallel_link"),
+    }
 
 
 def _extract_registered_emails_from_tab(reg_tab):
@@ -97,6 +160,165 @@ def _get_attendance_tab(target_db):
         return safe_execute(lambda: target_db.worksheet(portal_config.ATTENDANCE_TAB_NAME))
     except Exception:
         return safe_execute(lambda: target_db.sheet1)
+
+
+# ==========================================
+# 🌙 PURE-PYTHON HIJRI CONVERTER (UMM AL-QURA)
+# ==========================================
+_HIJRI_MONTHS_AR = [
+    "محرم", "صفر", "ربيع الأول", "ربيع الثاني",
+    "جمادى الأولى", "جمادى الآخرة", "رجب", "شعبان",
+    "رمضان", "شوال", "ذو القعدة", "ذو الحجة",
+]
+_MAKKAH_LAT = math.radians(21.4225)
+_MAKKAH_LON = 39.8262
+
+
+def _new_moon_jde(k):
+    t = k / 1236.85
+    t2, t3, t4 = t * t, t * t * t, t ** 4
+    jde = (
+        2451550.09766
+        + 29.530588861 * k
+        + 0.00015437 * t2
+        - 0.000000150 * t3
+        + 0.00000000073 * t4
+    )
+    e = 1 - 0.002516 * t - 0.0000074 * t2
+    m = math.radians((2.5534 + 29.10535670 * k - 0.0000014 * t2 - 0.00000011 * t3) % 360)
+    mp = math.radians((201.5643 + 385.81693528 * k + 0.0107582 * t2 + 0.00001238 * t3 - 0.000000058 * t4) % 360)
+    f = math.radians((160.7108 + 390.67050284 * k - 0.0016118 * t2 - 0.00000227 * t3 + 0.000000011 * t4) % 360)
+    om = math.radians((124.7746 - 1.56375588 * k + 0.0020672 * t2 + 0.00000215 * t3) % 360)
+    corr = (
+        -0.40720 * math.sin(mp) + 0.17241 * e * math.sin(m)
+        + 0.01608 * math.sin(2 * mp) + 0.01039 * math.sin(2 * f)
+        + 0.00739 * e * math.sin(mp - m) - 0.00514 * e * math.sin(mp + m)
+        + 0.00208 * e * e * math.sin(2 * m) - 0.00111 * math.sin(mp - 2 * f)
+        - 0.00057 * math.sin(mp + 2 * f) + 0.00056 * e * math.sin(2 * mp + m)
+        - 0.00042 * math.sin(3 * mp) + 0.00042 * e * math.sin(m + 2 * f)
+        + 0.00038 * e * math.sin(m - 2 * f) - 0.00024 * e * math.sin(2 * mp - m)
+        - 0.00017 * math.sin(om) - 0.00007 * math.sin(mp + 2 * m)
+        + 0.00004 * math.sin(2 * mp - 2 * f) + 0.00004 * math.sin(3 * m)
+        + 0.00003 * math.sin(mp + m - 2 * f) + 0.00003 * math.sin(2 * mp + 2 * f)
+        - 0.00003 * math.sin(mp + m + 2 * f) + 0.00003 * math.sin(mp - m + 2 * f)
+        - 0.00002 * math.sin(mp - m - 2 * f) - 0.00002 * math.sin(3 * mp + m)
+        + 0.00002 * math.sin(4 * mp)
+    )
+    return jde + corr
+
+
+def _jd_from_utc(dt_obj):
+    y, m, d = dt_obj.year, dt_obj.month, dt_obj.day
+    day_frac = (dt_obj.hour + dt_obj.minute / 60.0 + dt_obj.second / 3600.0) / 24.0
+    if m <= 2:
+        y -= 1
+        m += 12
+    a = y // 100
+    b = 2 - a + a // 4
+    return int(365.25 * (y + 4716)) + int(30.6001 * (m + 1)) + d + day_frac + b - 1524.5
+
+
+def _alt_at_utc(dt_utc, is_moon=False):
+    jd = _jd_from_utc(dt_utc)
+    t = (jd - 2451545.0) / 36525.0
+    eps = math.radians(23.439291 - 0.0130042 * t)
+    if not is_moon:
+        l0 = (280.46646 + 36000.76983 * t) % 360
+        m = math.radians((357.52911 + 35999.05029 * t) % 360)
+        c = (1.914602 - 0.004817 * t) * math.sin(m) + 0.019993 * math.sin(2 * m) + 0.000289 * math.sin(3 * m)
+        lam = math.radians((l0 + c) % 360)
+        ra = math.degrees(math.atan2(math.cos(eps) * math.sin(lam), math.cos(lam))) % 360
+        dec = math.asin(math.sin(eps) * math.sin(lam))
+    else:
+        lp = (218.3164477 + 481267.88123421 * t) % 360
+        d_ang = math.radians((297.8501921 + 445267.1114034 * t) % 360)
+        m = math.radians((357.5291092 + 35999.0502909 * t) % 360)
+        mp = math.radians((134.9633964 + 477198.8675055 * t) % 360)
+        f = math.radians((93.2720950 + 483202.0175233 * t) % 360)
+        lon = lp + (
+            6.289 * math.sin(mp) + 1.274 * math.sin(2 * d_ang - mp) + 0.658 * math.sin(2 * d_ang)
+            + 0.214 * math.sin(2 * mp) - 0.186 * math.sin(m) - 0.114 * math.sin(2 * f)
+            + 0.059 * math.sin(2 * d_ang - 2 * mp) + 0.057 * math.sin(2 * d_ang - m - mp)
+            + 0.053 * math.sin(2 * d_ang + mp) + 0.046 * math.sin(2 * d_ang - m)
+            + 0.041 * math.sin(mp - m) - 0.035 * math.sin(d_ang) - 0.031 * math.sin(mp + m)
+        )
+        lat = (
+            5.128 * math.sin(f) + 0.281 * math.sin(mp + f) + 0.278 * math.sin(mp - f)
+            + 0.173 * math.sin(2 * d_ang - f) + 0.055 * math.sin(2 * d_ang + f - mp)
+            + 0.046 * math.sin(2 * d_ang - f - mp) + 0.033 * math.sin(2 * d_ang + f)
+        )
+        lam, beta = math.radians(lon % 360), math.radians(lat)
+        ra = math.degrees(
+            math.atan2(math.sin(lam) * math.cos(eps) - math.tan(beta) * math.sin(eps), math.cos(lam))
+        ) % 360
+        dec = math.asin(math.sin(beta) * math.cos(eps) + math.cos(beta) * math.sin(eps) * math.sin(lam))
+    gmst = (280.46061837 + 360.98564736629 * (jd - 2451545.0) + 0.000387933 * t * t) % 360
+    hour_angle = math.radians(((gmst + _MAKKAH_LON) % 360 - ra + 180) % 360 - 180)
+    return math.degrees(
+        math.asin(
+            math.sin(_MAKKAH_LAT) * math.sin(dec)
+            + math.cos(_MAKKAH_LAT) * math.cos(dec) * math.cos(hour_angle)
+        )
+    )
+
+
+def _makkah_sunset_utc(d_obj):
+    t0 = datetime(d_obj.year, d_obj.month, d_obj.day, 14, 0, 0)
+    t1 = datetime(d_obj.year, d_obj.month, d_obj.day, 17, 0, 0)
+    for _ in range(22):
+        tm = t0 + (t1 - t0) / 2
+        if _alt_at_utc(tm, is_moon=False) > -0.833:
+            t0 = tm
+        else:
+            t1 = tm
+    return t0
+
+
+def greg_to_hijri_makkah(d_obj):
+    """
+    Pure-Python astronomical Umm al-Qura Hijri date converter (zero external API/packages).
+    Returns (hijri_year, hijri_month, hijri_day, hijri_month_name_ar).
+    """
+    est_k = int((d_obj.year + (d_obj.month - 0.5) / 12.0 - 2000.0) * 12.3685)
+    starts = []
+    for k in range(est_k - 2, est_k + 2):
+        idx = k - 327
+        hy = 1448 + idx // 12
+        hm = idx % 12 + 1
+        nm_utc = datetime(2000, 1, 1, 12, 0, 0) + timedelta(
+            days=(_new_moon_jde(k) - 69.0 / 86400.0 - 2451545.0)
+        )
+        d_nm = nm_utc.date()
+        ss0 = _makkah_sunset_utc(d_nm)
+        first_day = (
+            d_nm + timedelta(days=1)
+            if (nm_utc < ss0 and _alt_at_utc(ss0, is_moon=True) > 0.13)
+            else d_nm + timedelta(days=2)
+        )
+        starts.append((first_day, hy, hm, _HIJRI_MONTHS_AR[hm - 1]))
+    chosen = starts[0]
+    for item in starts:
+        if d_obj >= item[0]:
+            chosen = item
+    fd, hy, hm, hname = chosen
+    return hy, hm, (d_obj - fd).days + 1, hname
+
+
+def get_hijri_holiday_note(hm, hd):
+    """Return an Arabic holiday/Ramadan note for a Hijri (month, day), or ''."""
+    if hm == 9:
+        return "العشر الأواخر من رمضان (محتمل ليلة قدر)" if hd >= 21 else "شهر رمضان المبارك"
+    if hm == 10 and hd <= 3:
+        return "أيام عيد الفطر المبارك"
+    if hm == 12 and hd == 9:
+        return "يوم عرفة"
+    if hm == 12 and 10 <= hd <= 13:
+        return "أيام عيد الأضحى المبارك"
+    if hm == 1 and hd == 1:
+        return "رأس السنة الهجرية"
+    if hm == 1 and hd == 10:
+        return "يوم عاشوراء"
+    return ""
 
 
 # ==========================================
@@ -131,6 +353,14 @@ def get_meeting_info(meetings_data, meeting_day_name):
     if matches.empty:
         return None
     return matches.iloc[0]
+
+
+def get_sunday_sheet_id(meetings_data):
+    """Return the Target Sheet ID configured for Sunday ('الأحد'), or ''."""
+    sun_info = get_meeting_info(meetings_data, "الأحد")
+    if sun_info is None:
+        return ""
+    return str(sun_info.get("Target Sheet ID", "")).strip()
 
 
 # ==========================================
@@ -185,8 +415,335 @@ def get_live_registered_emails(target_sheet_id):
     return _extract_registered_emails_from_tab(reg_tab)
 
 
+def get_sunday_member_status(target_sheet_id, email_to_check, max_absences=4):
+    """Live check of Sunday Registration membership and absence suspension status."""
+    clean_email = str(email_to_check or "").strip().lower()
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    reg_tab = safe_execute(lambda: target_db.worksheet(portal_config.REGISTRATION_TAB_NAME))
+    records = safe_execute(lambda: reg_tab.get_all_records())
+    df = pd.DataFrame(records)
+    if df.empty or not clean_email:
+        return {"registered": False, "absences": 0, "is_active": False, "max_absences": int(max_absences)}
+
+    email_col = resolve_column_name(df.columns, "email")
+    abs_col = resolve_column_name(df.columns, "absences")
+    if not email_col:
+        return {"registered": False, "absences": 0, "is_active": False, "max_absences": int(max_absences)}
+
+    matches = df[df[email_col].astype(str).str.strip().str.lower() == clean_email]
+    if matches.empty:
+        return {"registered": False, "absences": 0, "is_active": False, "max_absences": int(max_absences)}
+
+    absences = _parse_int(matches.iloc[0].get(abs_col, 0), 0) if abs_col else 0
+    return {
+        "registered": True,
+        "absences": absences,
+        "is_active": absences < int(max_absences),
+        "max_absences": int(max_absences),
+    }
+
+
 # ==========================================
-# ✍️ CHECK-IN & REGISTRATION WRITES
+# 📅 SCHEDULE, CRUCIBLE CONFIG & BOOKINGS READS
+# ==========================================
+@st.cache_data(ttl=portal_config.TTL_SCHEDULE)
+def get_sunday_schedule_records(target_sheet_id):
+    """Load the flat Schedule tab with 1-indexed row_num. Returns [] if tab does not exist."""
+    try:
+        client = get_google_client()
+        target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+        ws = safe_execute(lambda: target_db.worksheet(portal_config.SCHEDULE_TAB_NAME))
+        values = safe_execute(lambda: ws.get_all_values())
+    except gspread.exceptions.WorksheetNotFound:
+        return []
+    except Exception:
+        return []
+
+    if not values or len(values) < 2:
+        return []
+
+    headers = [str(h).strip() for h in values[0]]
+    idx_map = {h: i for i, h in enumerate(headers)}
+
+    def _cell(row_vals, col_name):
+        i = idx_map.get(col_name)
+        return str(row_vals[i]).strip() if i is not None and i < len(row_vals) else ""
+
+    rows = []
+    for r_idx, row_vals in enumerate(values[1:], start=2):
+        iso_d = normalize_iso_date(_cell(row_vals, "Date"))
+        if not iso_d:
+            continue
+        rows.append(
+            {
+                "row_num": r_idx,
+                "Date": iso_d,
+                "Hijri_Date": _cell(row_vals, "Hijri_Date"),
+                "Holiday_Note": _cell(row_vals, "Holiday_Note"),
+                "Session_Type": (_cell(row_vals, "Session_Type").upper() or "REGULAR"),
+                "Display_Title": _cell(row_vals, "Display_Title"),
+                "Reading_Details": _cell(row_vals, "Reading_Details"),
+                "Duration": _cell(row_vals, "Duration"),
+                "Service_Quarter": _cell(row_vals, "Service_Quarter"),
+            }
+        )
+    rows.sort(key=lambda x: x["Date"])
+    return rows
+
+
+def get_schedule_entry(target_sheet_id, target_date_str):
+    """Return the Schedule row dict for target_date_str (YYYY-MM-DD), or None."""
+    norm_target = normalize_iso_date(target_date_str)
+    for row in get_sunday_schedule_records(target_sheet_id):
+        if row["Date"] == norm_target:
+            return row
+    return None
+
+
+def get_upcoming_and_previous_crucible(schedule_records, today_date_str):
+    """Return (next_crucible_dict_or_None, prev_crucible_date_str_or_None)."""
+    norm_today = normalize_iso_date(today_date_str)
+    crucibles = [r for r in schedule_records if r.get("Session_Type") == "CRUCIBLE"]
+    crucibles.sort(key=lambda x: x["Date"])
+
+    upcoming = [r for r in crucibles if r["Date"] >= norm_today]
+    next_crucible = upcoming[0] if upcoming else None
+    ref_date = next_crucible["Date"] if next_crucible else norm_today
+
+    previous = [r["Date"] for r in crucibles if r["Date"] < ref_date]
+    prev_crucible_date = previous[-1] if previous else None
+    return next_crucible, prev_crucible_date
+
+
+@st.cache_data(ttl=portal_config.TTL_CRUCIBLE_CONFIG)
+def load_crucible_config(target_sheet_id):
+    """Read key-value pairs from Crucible_Config merged over portal_config.CRUCIBLE_DEFAULTS."""
+    cfg = dict(portal_config.CRUCIBLE_DEFAULTS)
+    try:
+        client = get_google_client()
+        target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+        ws = safe_execute(lambda: target_db.worksheet(portal_config.CRUCIBLE_CONFIG_TAB_NAME))
+        records = safe_execute(lambda: ws.get_all_records())
+    except gspread.exceptions.WorksheetNotFound:
+        return cfg
+    except Exception:
+        return cfg
+
+    int_keys = {
+        "MAX_SPEAKERS_TOTAL",
+        "MIN_EVALUATORS_1Y",
+        "MAX_SPEAKERS_6M",
+        "MAX_LISTENERS",
+        "BOOKING_OPEN_DAYS_BEFORE",
+        "CRUCIBLE_PART_MINUTES",
+    }
+    bool_keys = {"ALLOW_FOLLOWUP_TRACK", "PARALLEL_ZOOM_ENABLED"}
+
+    for row in records:
+        key = str(row.get("Key", "")).strip()
+        if not key:
+            continue
+        val = row.get("Value", "")
+        if key in int_keys:
+            cfg[key] = _parse_int(val, cfg.get(key, 0))
+        elif key in bool_keys:
+            cfg[key] = _parse_bool(val, cfg.get(key, False))
+        else:
+            cleaned = str(val).strip() if val is not None else ""
+            if key == "OVERRIDE_FOR_DATE":
+                cfg[key] = normalize_iso_date(cleaned) if cleaned else ""
+            elif cleaned or key in (
+                "OVERRIDE_FOR_DATE",
+                "MEET_LINK_1_OVERRIDE",
+                "MEET_LINK_2_OVERRIDE",
+                "CRUCIBLE_GUIDE_URL",
+            ):
+                cfg[key] = cleaned
+    return cfg
+
+
+@st.cache_data(ttl=portal_config.TTL_CRUCIBLE_BOOKINGS)
+def get_crucible_bookings_records(target_sheet_id):
+    """Load Crucible_Bookings tab with 1-indexed row_num. Returns [] if missing."""
+    try:
+        client = get_google_client()
+        target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+        ws = safe_execute(lambda: target_db.worksheet(portal_config.CRUCIBLE_BOOKINGS_TAB_NAME))
+        values = safe_execute(lambda: ws.get_all_values())
+    except gspread.exceptions.WorksheetNotFound:
+        return []
+    except Exception:
+        return []
+
+    if not values or len(values) < 2:
+        return []
+
+    headers = [str(h).strip() for h in values[0]]
+    idx_map = {h: i for i, h in enumerate(headers)}
+
+    def _cell(row_vals, col_name):
+        i = idx_map.get(col_name)
+        return str(row_vals[i]).strip() if i is not None and i < len(row_vals) else ""
+
+    rows = []
+    for r_idx, row_vals in enumerate(values[1:], start=2):
+        c_date = normalize_iso_date(_cell(row_vals, "Crucible_Date"))
+        em = _cell(row_vals, "Email").lower()
+        if not c_date and not em:
+            continue
+        rows.append(
+            {
+                "row_num": r_idx,
+                "Crucible_Date": c_date,
+                "Timestamp": _cell(row_vals, "Timestamp"),
+                "Email": em,
+                "Member_Name": _cell(row_vals, "Member_Name"),
+                "Role": _cell(row_vals, "Role").upper(),
+                "Priority": _cell(row_vals, "Priority").upper(),
+                "Status": _cell(row_vals, "Status").upper(),
+                "Notes": _cell(row_vals, "Notes"),
+            }
+        )
+    return rows
+
+
+def get_previous_crucible_confirmed_speakers(all_bookings, prev_crucible_date):
+    """Return set of lowercase emails who were CONFIRMED speakers in the previous Crucible."""
+    if not prev_crucible_date:
+        return set()
+    return {
+        b["Email"]
+        for b in all_bookings
+        if b["Crucible_Date"] == prev_crucible_date
+        and b["Role"] in ("SPEAKER_1Y", "SPEAKER_6M")
+        and b["Status"] == "CONFIRMED"
+        and b["Email"]
+    }
+
+
+def evaluate_crucible_allocation(bookings_for_date, prev_speakers_set, crucible_cfg):
+    """
+    Live seat allocation simulator mirroring sunday_crucible.finalize_crucible_seats exactly.
+    Returns confirmed/waitlist lists plus live capacity flags for UI rendering.
+    """
+    max_speakers_total = int(crucible_cfg.get("MAX_SPEAKERS_TOTAL", 5))
+    min_evaluators_1y = int(crucible_cfg.get("MIN_EVALUATORS_1Y", 3))
+    max_speakers_6m = int(crucible_cfg.get("MAX_SPEAKERS_6M", 2))
+    max_listeners = int(crucible_cfg.get("MAX_LISTENERS", 10))
+    allow_followup = bool(crucible_cfg.get("ALLOW_FOLLOWUP_TRACK", True))
+    effective_max_6m = min(max_speakers_6m, max(0, max_speakers_total - min_evaluators_1y))
+
+    active_rows = []
+    for r in bookings_for_date:
+        st_val = str(r.get("Status", "")).strip().upper()
+        if st_val == "CANCELLED":
+            continue
+        em = str(r.get("Email", "")).strip().lower()
+        role = str(r.get("Role", "")).strip().upper()
+        if not em or "@" not in em or role not in ("SPEAKER_1Y", "SPEAKER_6M", "LISTENER", "FOLLOWUP"):
+            continue
+        prio = str(r.get("Priority", "")).strip().upper()
+        if role in ("SPEAKER_1Y", "SPEAKER_6M"):
+            prio = "P2" if (em in prev_speakers_set or prio == "P2") else "P1"
+        else:
+            prio = "P1"
+        item = dict(r)
+        item["Email"] = em
+        item["Role"] = role
+        item["computed_priority"] = prio
+        active_rows.append(item)
+
+    seen_role_email = set()
+    deduped = []
+    for item in active_rows:
+        key = (item["Email"], item["Role"])
+        if key in seen_role_email:
+            continue
+        seen_role_email.add(key)
+        deduped.append(item)
+
+    def _sort_key(item):
+        return (0 if item["computed_priority"] == "P1" else 1, item["row_num"])
+
+    cand_1y = sorted([x for x in deduped if x["Role"] == "SPEAKER_1Y"], key=_sort_key)
+    cand_6m = sorted([x for x in deduped if x["Role"] == "SPEAKER_6M"], key=_sort_key)
+    cand_listeners = sorted([x for x in deduped if x["Role"] == "LISTENER"], key=_sort_key)
+    cand_followup = sorted([x for x in deduped if x["Role"] == "FOLLOWUP"], key=_sort_key)
+
+    confirmed_1y = []
+    confirmed_6m = []
+    confirmed_emails_main = set()
+
+    for item in cand_1y:
+        if len(confirmed_1y) < min_evaluators_1y and (len(confirmed_1y) + len(confirmed_6m)) < max_speakers_total:
+            confirmed_1y.append(item)
+            confirmed_emails_main.add(item["Email"])
+
+    leftover_speakers = [x for x in cand_1y if x["Email"] not in confirmed_emails_main] + [
+        x for x in cand_6m if x["Email"] not in confirmed_emails_main
+    ]
+    leftover_speakers.sort(key=_sort_key)
+
+    for item in leftover_speakers:
+        if len(confirmed_1y) + len(confirmed_6m) >= max_speakers_total:
+            break
+        if item["Email"] in confirmed_emails_main:
+            continue
+        if item["Role"] == "SPEAKER_6M":
+            if len(confirmed_6m) < effective_max_6m:
+                confirmed_6m.append(item)
+                confirmed_emails_main.add(item["Email"])
+        else:
+            confirmed_1y.append(item)
+            confirmed_emails_main.add(item["Email"])
+
+    confirmed_listeners = []
+    for item in cand_listeners:
+        if item["Email"] in confirmed_emails_main:
+            continue
+        if len(confirmed_listeners) < max_listeners:
+            confirmed_listeners.append(item)
+            confirmed_emails_main.add(item["Email"])
+
+    confirmed_followup = cand_followup if allow_followup else []
+
+    confirmed_row_nums = {
+        x["row_num"] for x in (confirmed_1y + confirmed_6m + confirmed_listeners + confirmed_followup)
+    }
+    waitlist_rows = [
+        x for x in deduped if x["row_num"] not in confirmed_row_nums and x["Email"] not in confirmed_emails_main
+    ]
+
+    total_confirmed_speakers = len(confirmed_1y) + len(confirmed_6m)
+    speaker_seats_left_total = max(0, max_speakers_total - total_confirmed_speakers)
+    speaker_seats_left_6m = min(speaker_seats_left_total, max(0, effective_max_6m - len(confirmed_6m)))
+    listener_seats_left = max(0, max_listeners - len(confirmed_listeners))
+
+    computed_status_by_row = {
+        x["row_num"]: ("CONFIRMED" if x["row_num"] in confirmed_row_nums else "WAITLIST") for x in deduped
+    }
+
+    return {
+        "confirmed_1y": confirmed_1y,
+        "confirmed_6m": confirmed_6m,
+        "confirmed_listeners": confirmed_listeners,
+        "confirmed_followup": confirmed_followup,
+        "waitlist": waitlist_rows,
+        "computed_status_by_row": computed_status_by_row,
+        "effective_max_6m": effective_max_6m,
+        "total_confirmed_speakers": total_confirmed_speakers,
+        "speaker_seats_left_total": speaker_seats_left_total,
+        "speaker_seats_left_6m": speaker_seats_left_6m,
+        "listener_seats_left": listener_seats_left,
+        "is_speakers_full": speaker_seats_left_total == 0,
+        "is_6m_locked": speaker_seats_left_6m == 0,
+        "is_listeners_full": listener_seats_left == 0,
+    }
+
+
+# ==========================================
+# ✍️ CHECK-IN, REGISTRATION & CRUCIBLE WRITES
 # ==========================================
 def record_attendance_checkin(target_sheet_id, user_email, baghdad_tz):
     """Record a member's check-in timestamp in Baghdad time and invalidate today's attendance cache."""
@@ -218,6 +775,380 @@ def register_member_email(target_sheet_id, user_email, baghdad_tz):
         )
     )
     get_cached_registered_emails.clear()
+
+
+def _ensure_crucible_bookings_tab(target_db):
+    try:
+        return safe_execute(lambda: target_db.worksheet(portal_config.CRUCIBLE_BOOKINGS_TAB_NAME))
+    except gspread.exceptions.WorksheetNotFound:
+        ws = safe_execute(
+            lambda: target_db.add_worksheet(
+                title=portal_config.CRUCIBLE_BOOKINGS_TAB_NAME,
+                rows=500,
+                cols=len(portal_config.CRUCIBLE_BOOKINGS_HEADERS),
+            )
+        )
+        safe_execute(lambda: ws.update("A1:H1", [portal_config.CRUCIBLE_BOOKINGS_HEADERS]))
+        return ws
+
+
+def submit_crucible_booking(
+    target_sheet_id,
+    crucible_date,
+    email,
+    member_name,
+    role,
+    priority,
+    status,
+    notes,
+    baghdad_tz,
+):
+    """
+    Append a Crucible booking at the bottom of Crucible_Bookings (preserves FCFS row_num ordering
+    expected by sunday_crucible.py). Uses RAW input so YYYY-MM-DD remains plain text.
+    """
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    ws = _ensure_crucible_bookings_tab(target_db)
+
+    now_str = datetime.now(baghdad_tz).strftime("%Y-%m-%d %H:%M:%S")
+    row_values = [
+        normalize_iso_date(crucible_date),
+        now_str,
+        str(email).strip().lower(),
+        str(member_name or "").strip(),
+        str(role).strip().upper(),
+        str(priority).strip().upper(),
+        str(status).strip().upper(),
+        str(notes or "").strip()[:250],
+    ]
+    safe_execute(lambda: ws.append_row(row_values, value_input_option="RAW"))
+    get_crucible_bookings_records.clear()
+
+
+def cancel_crucible_booking(target_sheet_id, crucible_date, email, role=None):
+    """
+    Mark matching active booking row(s) as CANCELLED (audit-safe, never deletes rows).
+    Returns number of rows updated.
+    """
+    norm_date = normalize_iso_date(crucible_date)
+    clean_email = str(email or "").strip().lower()
+    target_role = str(role).strip().upper() if role else None
+
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    try:
+        ws = safe_execute(lambda: target_db.worksheet(portal_config.CRUCIBLE_BOOKINGS_TAB_NAME))
+    except gspread.exceptions.WorksheetNotFound:
+        return 0
+
+    values = safe_execute(lambda: ws.get_all_values())
+    if not values or len(values) < 2:
+        return 0
+
+    headers = [str(h).strip() for h in values[0]]
+    if "Status" not in headers or "Email" not in headers or "Crucible_Date" not in headers:
+        return 0
+
+    d_idx = headers.index("Crucible_Date")
+    e_idx = headers.index("Email")
+    r_idx = headers.index("Role") if "Role" in headers else None
+    s_idx = headers.index("Status")
+
+    cells = []
+    for row_num, row_vals in enumerate(values[1:], start=2):
+        b_date = normalize_iso_date(row_vals[d_idx] if d_idx < len(row_vals) else "")
+        b_email = (row_vals[e_idx] if e_idx < len(row_vals) else "").strip().lower()
+        b_role = (row_vals[r_idx] if r_idx is not None and r_idx < len(row_vals) else "").strip().upper()
+        b_status = (row_vals[s_idx] if s_idx < len(row_vals) else "").strip().upper()
+
+        if b_date == norm_date and b_email == clean_email and b_status != "CANCELLED":
+            if target_role is None or b_role == target_role:
+                cells.append(gspread.Cell(row=row_num, col=s_idx + 1, value="CANCELLED"))
+
+    if cells:
+        safe_execute(lambda: ws.update_cells(cells))
+        get_crucible_bookings_records.clear()
+    return len(cells)
+
+
+# ==========================================
+# 🛠️ ADMIN SCHEDULE & CRUCIBLE WRITERS
+# ==========================================
+def _ensure_schedule_tab(target_db):
+    try:
+        return safe_execute(lambda: target_db.worksheet(portal_config.SCHEDULE_TAB_NAME))
+    except gspread.exceptions.WorksheetNotFound:
+        ws = safe_execute(
+            lambda: target_db.add_worksheet(
+                title=portal_config.SCHEDULE_TAB_NAME,
+                rows=500,
+                cols=len(portal_config.SCHEDULE_HEADERS),
+            )
+        )
+        safe_execute(lambda: ws.update("A1:H1", [portal_config.SCHEDULE_HEADERS]))
+        return ws
+
+
+def update_schedule_row(target_sheet_id, row_num, session_type, display_title, reading_details, duration):
+    """Update Session_Type, Display_Title, Reading_Details, and Duration (cols D:G) for a Schedule row."""
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    ws = _ensure_schedule_tab(target_db)
+    safe_execute(
+        lambda: ws.update(
+            f"D{row_num}:G{row_num}",
+            [[
+                str(session_type).strip().upper(),
+                str(display_title).strip(),
+                str(reading_details).strip(),
+                str(duration).strip(),
+            ]],
+            value_input_option="RAW",
+        )
+    )
+    get_sunday_schedule_records.clear()
+
+
+def _migrate_crucible_bookings_dates(target_db, date_swap_map):
+    """
+    Atomically remap Crucible_Date values in Crucible_Bookings using an explicit dict
+    (e.g. {'2027-02-21': '2027-02-28', '2027-02-28': '2027-02-21'}).
+    """
+    if not date_swap_map:
+        return 0
+    try:
+        ws = safe_execute(lambda: target_db.worksheet(portal_config.CRUCIBLE_BOOKINGS_TAB_NAME))
+        values = safe_execute(lambda: ws.get_all_values())
+    except gspread.exceptions.WorksheetNotFound:
+        return 0
+
+    if not values or len(values) < 2:
+        return 0
+
+    headers = [str(h).strip() for h in values[0]]
+    if "Crucible_Date" not in headers or "Status" not in headers:
+        return 0
+
+    d_idx = headers.index("Crucible_Date")
+    s_idx = headers.index("Status")
+    cells = []
+    for r_num, row_vals in enumerate(values[1:], start=2):
+        b_date = normalize_iso_date(row_vals[d_idx] if d_idx < len(row_vals) else "")
+        b_status = (row_vals[s_idx] if s_idx < len(row_vals) else "").strip().upper()
+        if b_status != "CANCELLED" and b_date in date_swap_map:
+            cells.append(gspread.Cell(row=r_num, col=d_idx + 1, value=date_swap_map[b_date]))
+
+    if cells:
+        safe_execute(lambda: ws.update_cells(cells))
+        get_crucible_bookings_records.clear()
+    return len(cells)
+
+
+def swap_schedule_weeks(target_sheet_id, row_a, row_b):
+    """
+    Swap Session_Type, Display_Title, Reading_Details, and Duration between two Schedule rows,
+    keeping dates/Hijri/holiday notes anchored. Migrates active Crucible bookings automatically.
+    Returns number of migrated booking rows.
+    """
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    ws = _ensure_schedule_tab(target_db)
+
+    payload_a = [
+        row_b["Session_Type"],
+        row_b["Display_Title"],
+        row_b["Reading_Details"],
+        row_b["Duration"],
+    ]
+    payload_b = [
+        row_a["Session_Type"],
+        row_a["Display_Title"],
+        row_a["Reading_Details"],
+        row_a["Duration"],
+    ]
+
+    safe_execute(
+        lambda: ws.batch_update(
+            [
+                {"range": f"D{row_a['row_num']}:G{row_a['row_num']}", "values": [payload_a]},
+                {"range": f"D{row_b['row_num']}:G{row_b['row_num']}", "values": [payload_b]},
+            ],
+            value_input_option="RAW",
+        )
+    )
+    get_sunday_schedule_records.clear()
+
+    swap_map = {}
+    if row_a["Session_Type"] == "CRUCIBLE" and row_b["Session_Type"] != "CRUCIBLE":
+        swap_map[row_a["Date"]] = row_b["Date"]
+    elif row_b["Session_Type"] == "CRUCIBLE" and row_a["Session_Type"] != "CRUCIBLE":
+        swap_map[row_b["Date"]] = row_a["Date"]
+    elif row_a["Session_Type"] == "CRUCIBLE" and row_b["Session_Type"] == "CRUCIBLE":
+        swap_map[row_a["Date"]] = row_b["Date"]
+        swap_map[row_b["Date"]] = row_a["Date"]
+
+    return _migrate_crucible_bookings_dates(target_db, swap_map)
+
+
+# Exact approved 52-week fellowship cycle (13 STEP_1, 13 STEP_10, 11 CRUCIBLE, 10 LITERATURE, 4 BUSINESS, 1 GULF_DAY)
+_CYCLE_52_PATTERN = [
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "BUSINESS",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "BUSINESS",
+    "STEP_1", "STEP_10", "GULF_DAY",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "BUSINESS",
+    "STEP_10", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "BUSINESS",
+]
+
+
+def build_year_schedule_rows(start_sunday, weeks_count=52):
+    """Build pure list-of-lists Schedule rows starting on start_sunday with Umm al-Qura Hijri dates."""
+    if start_sunday.weekday() != 6:
+        raise ValueError("تاريخ البداية يجب أن يكون يوم أحد.")
+
+    business_names = ["اجتماع العمل الأول", "اجتماع العمل الثاني", "اجتماع العمل الثالث", "اجتماع العمل الرابع"]
+    business_idx = 0
+    rows = []
+
+    for i in range(int(weeks_count)):
+        d_obj = start_sunday + timedelta(days=7 * i)
+        hy, hm, hd, hname = greg_to_hijri_makkah(d_obj)
+        hijri_str = f"{hd} {hname} {hy}"
+        holiday_note = get_hijri_holiday_note(hm, hd)
+        stype = _CYCLE_52_PATTERN[i % len(_CYCLE_52_PATTERN)]
+
+        if stype == "BUSINESS":
+            title = business_names[business_idx % len(business_names)]
+            business_idx += 1
+        else:
+            title = portal_config.SUNDAY_DEFAULT_TITLES[stype]
+
+        reading = portal_config.SUNDAY_DEFAULT_READINGS[stype]
+        duration = "ساعتان (120 دقيقة)" if stype == "CRUCIBLE" else "المدة الاعتيادية"
+        quarter = f"Q{((i % 52) // 13) + 1}"
+
+        rows.append([
+            d_obj.strftime("%Y-%m-%d"),
+            hijri_str,
+            holiday_note,
+            stype,
+            title,
+            reading,
+            duration,
+            quarter,
+        ])
+    return rows
+
+
+def generate_next_year_schedule(target_sheet_id, start_sunday_date=None, weeks_count=52):
+    """
+    Append the next 52-week cycle to the Schedule tab without touching past archives.
+    Defaults to 7 days after the latest date currently in Schedule.
+    Returns (rows_added: int, start_iso: str, end_iso: str).
+    """
+    existing = get_sunday_schedule_records(target_sheet_id)
+    existing_dates = {r["Date"] for r in existing}
+
+    if start_sunday_date is None:
+        if existing:
+            latest_d = datetime.strptime(existing[-1]["Date"], "%Y-%m-%d").date()
+            start_sunday_date = latest_d + timedelta(days=7)
+        else:
+            start_sunday_date = date(2027, 1, 3)
+
+    if start_sunday_date.weekday() != 6:
+        days_to_sunday = (6 - start_sunday_date.weekday()) % 7
+        start_sunday_date = start_sunday_date + timedelta(days=days_to_sunday)
+
+    new_rows = [
+        r for r in build_year_schedule_rows(start_sunday_date, weeks_count=weeks_count)
+        if r[0] not in existing_dates
+    ]
+    if not new_rows:
+        return 0, "", ""
+
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    ws = _ensure_schedule_tab(target_db)
+    safe_execute(lambda: ws.append_rows(new_rows, value_input_option="RAW"))
+    get_sunday_schedule_records.clear()
+    return len(new_rows), new_rows[0][0], new_rows[-1][0]
+
+
+def update_crucible_config_values(target_sheet_id, updates_dict):
+    """Update key-value settings inside Crucible_Config (appending missing keys) and clear cache."""
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    try:
+        ws = safe_execute(lambda: target_db.worksheet(portal_config.CRUCIBLE_CONFIG_TAB_NAME))
+    except gspread.exceptions.WorksheetNotFound:
+        ws = safe_execute(
+            lambda: target_db.add_worksheet(title=portal_config.CRUCIBLE_CONFIG_TAB_NAME, rows=100, cols=3)
+        )
+        safe_execute(lambda: ws.update("A1:C1", [["Key", "Value", "Description"]]))
+
+    values = safe_execute(lambda: ws.get_all_values())
+    key_to_row = {}
+    for r_num, row_vals in enumerate(values[1:], start=2):
+        k = str(row_vals[0]).strip() if row_vals else ""
+        if k:
+            key_to_row[k] = r_num
+
+    cells = []
+    rows_to_append = []
+    for k, v in updates_dict.items():
+        val_str = "TRUE" if v is True else ("FALSE" if v is False else str(v).strip())
+        if k in key_to_row:
+            cells.append(gspread.Cell(row=key_to_row[k], col=2, value=val_str))
+        else:
+            rows_to_append.append([k, val_str, ""])
+
+    if cells:
+        safe_execute(lambda: ws.update_cells(cells))
+    if rows_to_append:
+        safe_execute(lambda: ws.append_rows(rows_to_append, value_input_option="RAW"))
+    load_crucible_config.clear()
+
+
+def admin_update_booking_row(target_sheet_id, row_num, new_priority, new_status, new_notes=None):
+    """Admin override for a specific row's Priority, Status, and optional Notes in Crucible_Bookings."""
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    ws = safe_execute(lambda: target_db.worksheet(portal_config.CRUCIBLE_BOOKINGS_TAB_NAME))
+    headers = [str(h).strip() for h in safe_execute(lambda: ws.row_values(1))]
+
+    cells = []
+    if "Priority" in headers:
+        cells.append(gspread.Cell(row=row_num, col=headers.index("Priority") + 1, value=str(new_priority).upper()))
+    if "Status" in headers:
+        cells.append(gspread.Cell(row=row_num, col=headers.index("Status") + 1, value=str(new_status).upper()))
+    if new_notes is not None and "Notes" in headers:
+        cells.append(gspread.Cell(row=row_num, col=headers.index("Notes") + 1, value=str(new_notes).strip()[:250]))
+
+    if cells:
+        safe_execute(lambda: ws.update_cells(cells))
+        get_crucible_bookings_records.clear()
+
+
+def clear_all_portal_caches():
+    """Clear all Streamlit data caches (used by Admin panel after manual updates)."""
+    get_meetings_data.clear()
+    get_cached_registered_emails.clear()
+    get_todays_attendees.clear()
+    get_sunday_schedule_records.clear()
+    load_crucible_config.clear()
+    get_crucible_bookings_records.clear()
 
 
 # ==========================================
@@ -281,9 +1212,37 @@ def log_sunday_self_removal(sun_db, deleted_email, baghdad_tz):
         return False, str(exc)
 
 
+def _cancel_upcoming_crucible_for_deleted_member(sun_db, deleted_email, today_iso):
+    """Silently cancel upcoming Crucible bookings when a Sunday member deletes their account."""
+    try:
+        ws = safe_execute(lambda: sun_db.worksheet(portal_config.CRUCIBLE_BOOKINGS_TAB_NAME))
+        values = safe_execute(lambda: ws.get_all_values())
+        if not values or len(values) < 2:
+            return
+        headers = [str(h).strip() for h in values[0]]
+        if "Crucible_Date" not in headers or "Email" not in headers or "Status" not in headers:
+            return
+        d_idx = headers.index("Crucible_Date")
+        e_idx = headers.index("Email")
+        s_idx = headers.index("Status")
+        cells = []
+        for row_num, row_vals in enumerate(values[1:], start=2):
+            b_date = normalize_iso_date(row_vals[d_idx] if d_idx < len(row_vals) else "")
+            b_email = (row_vals[e_idx] if e_idx < len(row_vals) else "").strip().lower()
+            b_status = (row_vals[s_idx] if s_idx < len(row_vals) else "").strip().upper()
+            if b_email == deleted_email and b_date >= today_iso and b_status != "CANCELLED":
+                cells.append(gspread.Cell(row=row_num, col=s_idx + 1, value="CANCELLED"))
+        if cells:
+            safe_execute(lambda: ws.update_cells(cells))
+            get_crucible_bookings_records.clear()
+    except Exception:
+        pass
+
+
 def delete_email_from_all_meetings(delete_email, baghdad_tz):
     """
-    Delete delete_email from Registration across all configured meetings and log Sunday removals.
+    Delete delete_email from Registration across all configured meetings, log Sunday removals,
+    and cancel any upcoming Crucible bookings.
     Returns dict: {"deleted_from_any": bool, "warnings": list[str]}.
     """
     client = get_google_client()
@@ -291,6 +1250,7 @@ def delete_email_from_all_meetings(delete_email, baghdad_tz):
     deleted_from_any = False
     warnings = []
     seen_targets = set()
+    today_iso = datetime.now(baghdad_tz).strftime("%Y-%m-%d")
 
     if meetings_data_del.empty or "Meeting Day" not in meetings_data_del.columns:
         return {"deleted_from_any": False, "warnings": []}
@@ -326,6 +1286,7 @@ def delete_email_from_all_meetings(delete_email, baghdad_tz):
                 logged_ok, log_err = log_sunday_self_removal(target_db_del, delete_email, baghdad_tz)
                 if not logged_ok:
                     warnings.append(f"تم الحذف بنجاح، لكن تعذر توثيق سجل الإزالة تلقائياً: {log_err}")
+                _cancel_upcoming_crucible_for_deleted_member(target_db_del, delete_email, today_iso)
         except Exception:
             continue
 
@@ -418,11 +1379,54 @@ def evaluate_sunday_eligibility(email_to_check, baghdad_tz):
 
 
 # ==========================================
-# 🔌 PHASE 3 EXTENSION HOOK (CLOSED-ROOM NOTICE)
+# 🔌 SPECIAL SESSION / PARALLEL ROOM NOTICE
 # ==========================================
 def get_active_room_notice(meetings_data, selected_meeting, today_date_str):
     """
-    Phase 3 extension hook: return a custom closed-room notice dict when a special session
-    (such as 'بوتقة التعافي') closes the regular Zoom room. Returns None in Phase 1.
+    Return a structured notice dict when Sunday is CRUCIBLE or CANCELLED in Schedule.
+    Returns None for regular open meetings (STEP_1, STEP_10, LITERATURE, BUSINESS, GULF_DAY, الأربعاء).
     """
+    if str(selected_meeting).strip() != "الأحد":
+        return None
+
+    sun_info = get_meeting_info(meetings_data, "الأحد")
+    if sun_info is None:
+        return None
+
+    sun_sheet_id = str(sun_info.get("Target Sheet ID", "")).strip()
+    if not sun_sheet_id:
+        return None
+
+    entry = get_schedule_entry(sun_sheet_id, today_date_str)
+    if not entry:
+        return None
+
+    session_type = entry.get("Session_Type", "REGULAR")
+    if session_type == "CANCELLED":
+        return {
+            "session_type": "CANCELLED",
+            "display_title": entry.get("Display_Title") or "اجتماع ملغى",
+            "allow_parallel": False,
+            "parallel_link": "",
+            "message": (
+                f"⏸️ **{entry.get('Display_Title') or 'اجتماع الأحد ملغى لهذا الأسبوع'}.**\n\n"
+                "جميع أعضاء اجتماع الأحد معفيّون تلقائياً من احتساب الغياب لهذا الأسبوع."
+            ),
+        }
+
+    if session_type == "CRUCIBLE":
+        crucible_cfg = load_crucible_config(sun_sheet_id)
+        links = resolve_meeting_links(sun_info)
+        parallel_enabled = bool(crucible_cfg.get("PARALLEL_ZOOM_ENABLED", True))
+        return {
+            "session_type": "CRUCIBLE",
+            "display_title": entry.get("Display_Title") or "اجتماع بوتقة التعافي",
+            "allow_parallel": parallel_enabled,
+            "parallel_link": links["parallel_link"] if parallel_enabled else "",
+            "message": (
+                "🔥 **الليلة موعد «بوتقة التعافي» الشهرية المغلقة (للمسجّلين مسبقاً عبر رابط الإيميل).**\n\n"
+                "✅ **إعفاء تام من الغياب:** جميع أعضاء اجتماع الأحد معفيّون تلقائياً من احتساب الغياب هذا الأسبوع."
+            ),
+        }
+
     return None
