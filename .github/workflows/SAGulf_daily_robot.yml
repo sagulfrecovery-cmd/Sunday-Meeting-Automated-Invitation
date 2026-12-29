@@ -2,11 +2,16 @@ name: Daily Fellowship Robot
 
 on:
   workflow_dispatch:
+    inputs:
+      robot_mode:
+        description: 'Execution mode (auto, daily, special_dispatch, maintenance)'
+        required: false
+        default: 'auto'
 
 jobs:
   run-robot:
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,9 +27,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Daily Robot
+      - name: Run Fellowship Robot
         env:
           GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
           SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
           APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
+          CRUCIBLE_MEET_WEBAPP_URL: ${{ secrets.CRUCIBLE_MEET_WEBAPP_URL }}
+          CRUCIBLE_MEET_SECRET_TOKEN: ${{ secrets.CRUCIBLE_MEET_SECRET_TOKEN }}
+          ROBOT_MODE: ${{ github.event.inputs.robot_mode || 'auto' }}
         run: python robot.py
