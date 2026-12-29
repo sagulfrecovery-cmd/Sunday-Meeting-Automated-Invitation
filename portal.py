@@ -4,6 +4,8 @@ import streamlit as st
 
 import portal_config
 import portal_ui
+import tab_admin
+import tab_crucible
 import tab_join
 import tab_sunday
 import tab_wednesday
@@ -76,10 +78,11 @@ with st.expander("🌍 التوقيت الحالي ومواعيد الاجتما
     )
 
 # ==========================================
-# 🔘 MODULAR TABS (EASY TO EXTEND IN PHASE 3)
+# 🔘 MODULAR TABS
 # ==========================================
 TAB_DEFINITIONS = [
     ("🚪 دخول الاجتماع", lambda: tab_join.render(time_state, baghdad_tz, is_testing=is_testing)),
+    ("🔥 بوتقة التعافي", lambda: tab_crucible.render(time_state, baghdad_tz, is_testing=is_testing)),
     ("📝 التسجيل للأربعاء (المفتوح)", lambda: tab_wednesday.render(time_state, baghdad_tz)),
     ("🔒 التسجيل للأحد (المغلق)", lambda: tab_sunday.render(time_state, baghdad_tz)),
 ]
@@ -91,6 +94,12 @@ for container, (label, render_fn) in zip(tab_containers, TAB_DEFINITIONS):
         _render_isolated_tab(label, render_fn)
 
 # ==========================================
-# 📖 USER GUIDE FOOTER
+# 📖 USER GUIDE FOOTER & DISCREET ADMIN PANEL
 # ==========================================
 portal_ui.render_user_guide_footer()
+
+with st.expander(
+    "🛠️ لوحة المشرفين والسكرتارية",
+    expanded=bool(st.session_state.get("portal_admin_authed", False)),
+):
+    _render_isolated_tab("لوحة المشرفين والسكرتارية", lambda: tab_admin.render(time_state, baghdad_tz))
