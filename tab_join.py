@@ -24,10 +24,29 @@ def _is_valid_http_url(url):
     return low.startswith("https://") or low.startswith("http://")
 
 
-def _reset_join_verification():
-    """Clear staged verification keys when switching meeting, email, or session mode."""
+def _is_valid_email_format(email_str):
+    em = str(email_str or "").strip()
+    if not em or " " in em or em.count("@") != 1:
+        return False
+    local, domain = em.split("@", 1)
+    return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
+
+
+def _reset_join_verification(clear_email=False):
+    """Clear staged verification keys when switching meeting, email, gate window, or session mode."""
     st.session_state["trap_stage_1_passed"] = False
-    for k in ("active_meeting_link", "zoom_link", "is_rejoin", "verified_key", "target_id", "is_parallel_entry"):
+    keys_to_clear = [
+        "active_meeting_link",
+        "zoom_link",
+        "is_rejoin",
+        "verified_key",
+        "target_id",
+        "is_parallel_entry",
+        "entry_unlocked",
+    ]
+    if clear_email:
+        keys_to_clear.append("verified_email")
+    for k in keys_to_clear:
         st.session_state.pop(k, None)
 
 
@@ -68,6 +87,8 @@ def _render_self_delete_section(baghdad_tz):
         if st.button("🗑️ حذف حسابي الآن", type="secondary", use_container_width=True, key="execute_delete_btn"):
             if not delete_email:
                 st.error("يرجى إدخال البريد الإلكتروني الذي ترغب في حذفه.")
+            elif not _is_valid_email_format(delete_email):
+                st.error("يرجى إدخال صيغة بريد إلكتروني صحيحة (مثل: name@example.com).")
             elif not confirm_delete:
                 st.error("يرجى تفعيل خيار التأكيد (وضع علامة صح) لتنفيذ الحذف.")
             else:
@@ -77,6 +98,9 @@ def _render_self_delete_section(baghdad_tz):
                     result = portal_data.delete_email_from_all_meetings(delete_email, baghdad_tz)
 
                     if result["deleted_from_any"]:
+                        if st.session_state.get("verified_email") == delete_email:
+                            _reset_join_verification(clear_email=True)
+
                         if result["warnings"]:
                             st.session_state["delete_warning_msg"] = " | ".join(result["warnings"])
 
@@ -144,6 +168,25 @@ def render(time_state, baghdad_tz, is_testing=False):
         _render_self_delete_section(baghdad_tz)
         return
 
+    # In test_mode, allow simulating any date from Schedule (e.g., CRUCIBLE, STEP_1, CANCELLED)
+    schedule_lookup_date = today_date_str
+    if is_testing and selected_meeting == "الأحد":
+        try:
+            sched_rows = portal_data.get_sunday_schedule_records(target_id)
+            if sched_rows:
+                date_options = [today_date_str] + [r["Date"] for r in sched_rows if r["Date"] != today_date_str]
+                label_map = {today_date_str: f"{today_date_str} (تاريخ اليوم الفعلي)"}
+                for r in sched_rows:
+                    label_map[r["Date"]] = f"{r['Date']} — {r['Session_Type']} ({r['Display_Title']})"
+                schedule_lookup_date = st.selectbox(
+                    "🧪 محاكاة تاريخ من جدول الأحد (وضع الاختبار فقط):",
+                    options=date_options,
+                    format_func=lambda d: label_map.get(d, d),
+                    key="test_sunday_schedule_date",
+                )
+        except Exception:
+            schedule_lookup_date = today_date_str
+
     links = portal_data.resolve_meeting_links(meeting_info)
     active_meeting_link = links["main_link"]
     is_parallel_mode = False
@@ -154,11 +197,11 @@ def render(time_state, baghdad_tz, is_testing=False):
     if selected_meeting == "الأحد":
         room_notice = None
         try:
-            room_notice = portal_data.get_active_room_notice(meetings_data, selected_meeting, today_date_str)
-        except Exception as exc:
+            room_notice = portal_data.get_active_room_notice(meetings_data, selected_meeting, schedule_lookup_date)
+        except Exception:
             st.warning(
-                f"⚠️ تعذر التحقق من جدول جلسات الأحد مؤقتاً ({exc}). "
-                "يمكنك إعادة تحديث الصفحة، أو المتابعة للاجتماع الاعتيادي أدناه."
+                "⚠️ تعذر التحقق من جدول جلسات الأحد مؤقتاً بسبب ضغط الاتصال. "
+                "يُرجى تحديث الصفحة للتأكد من نوع اجتماع الليلة، أو المتابعة أدناه."
             )
 
         if room_notice:
@@ -200,7 +243,7 @@ def render(time_state, baghdad_tz, is_testing=False):
                 )
         else:
             try:
-                sched_entry = portal_data.get_schedule_entry(target_id, today_date_str)
+                sched_entry = portal_data.get_schedule_entry(target_id, schedule_lookup_date)
                 if sched_entry:
                     schedule_title = sched_entry.get("Display_Title", "")
                     schedule_reading = sched_entry.get("Reading_Details", "")
@@ -215,9 +258,15 @@ def render(time_state, baghdad_tz, is_testing=False):
         _render_self_delete_section(baghdad_tz)
         return
 
-    platform_label = _detect_platform_label(active_meeting_link)
-    verified_key = (selected_meeting, today_date_str, is_parallel_mode, active_meeting_link)
+    # Guard against room-lock bypass: if gate switched to REJOIN_ONLY before member clicked direct_entry_btn, reset!
+    if (
+        gate_status == "REJOIN_ONLY"
+        and st.session_state.get("trap_stage_1_passed", False)
+        and not st.session_state.get("is_rejoin", False)
+    ):
+        _reset_join_verification()
 
+    verified_key = (selected_meeting, schedule_lookup_date, is_parallel_mode, active_meeting_link)
     if st.session_state.get("verified_key") and st.session_state.get("verified_key") != verified_key:
         _reset_join_verification()
 
@@ -262,15 +311,14 @@ def render(time_state, baghdad_tz, is_testing=False):
         st.text_input(
             "البريد الإلكتروني المسجل:",
             placeholder="example@email.com",
-            value=st.session_state.get("verified_email", ""),
             key="join_email_input",
         )
         .strip()
         .lower()
     )
 
-    if "verified_email" in st.session_state and user_email != st.session_state["verified_email"]:
-        _reset_join_verification()
+    if st.session_state.get("verified_email") and user_email != st.session_state["verified_email"]:
+        _reset_join_verification(clear_email=True)
 
     if "session_attendees" not in st.session_state or not isinstance(st.session_state["session_attendees"], dict):
         st.session_state["session_attendees"] = {}
@@ -295,6 +343,8 @@ def render(time_state, baghdad_tz, is_testing=False):
             if st.button(btn_text, type="primary", use_container_width=True, key="verify_btn"):
                 if not user_email:
                     st.warning("يرجى إدخال البريد الإلكتروني.")
+                elif not _is_valid_email_format(user_email):
+                    st.warning("يرجى إدخال صيغة بريد إلكتروني صحيحة (مثل: name@example.com).")
                 else:
                     with st.spinner("جاري التحقق..."):
                         try:
@@ -313,6 +363,7 @@ def render(time_state, baghdad_tz, is_testing=False):
                                     st.session_state["verified_key"] = verified_key
                                     st.session_state["target_id"] = target_id
                                     st.session_state["is_parallel_entry"] = is_parallel_mode
+                                    st.session_state["entry_unlocked"] = False
                                     st.rerun()
                                 else:
                                     st.error("❌ عذراً، لم نجد تسجيل حضور لك اليوم قبل إغلاق البوابة.")
@@ -326,14 +377,28 @@ def render(time_state, baghdad_tz, is_testing=False):
                                         portal_data.get_cached_registered_emails.clear()
 
                                 if is_registered:
+                                    # Deduplicate check-in if member already checked in earlier today
+                                    already_checked_in = (
+                                        user_email in st.session_state["session_attendees"][attendee_bucket]
+                                    )
+                                    if not already_checked_in:
+                                        try:
+                                            todays_attendees = portal_data.get_todays_attendees(
+                                                target_id, today_date_str
+                                            )
+                                            already_checked_in = user_email in todays_attendees
+                                        except Exception:
+                                            already_checked_in = False
+
                                     st.session_state["trap_stage_1_passed"] = True
                                     st.session_state["active_meeting_link"] = active_meeting_link
-                                    st.session_state["is_rejoin"] = False
+                                    st.session_state["is_rejoin"] = already_checked_in
                                     st.session_state["verified_email"] = user_email
                                     st.session_state["verified_meeting"] = selected_meeting
                                     st.session_state["verified_key"] = verified_key
                                     st.session_state["target_id"] = target_id
                                     st.session_state["is_parallel_entry"] = is_parallel_mode
+                                    st.session_state["entry_unlocked"] = False
                                     st.rerun()
                                 elif selected_meeting == "الأربعاء":
                                     st.error(
@@ -369,11 +434,10 @@ def render(time_state, baghdad_tz, is_testing=False):
             else f"🚀 الدخول المباشر لقاعة {entry_platform}"
         )
 
-        if st.button(btn_label, type="primary", use_container_width=True, key="direct_entry_btn"):
+        clicked_direct = st.button(btn_label, type="primary", use_container_width=True, key="direct_entry_btn")
+        if clicked_direct:
             user_email_to_record = st.session_state["verified_email"]
-            checkin_recorded = st.session_state.get("is_rejoin", False)
-
-            if not checkin_recorded:
+            if not st.session_state.get("is_rejoin", False):
                 with st.spinner("جاري تأكيد دخولك للقاعة..."):
                     try:
                         portal_data.record_attendance_checkin(
@@ -384,8 +448,10 @@ def render(time_state, baghdad_tz, is_testing=False):
                     except Exception as exc:
                         st.warning(f"⚠️ تعذر حفظ سجل الحضور مؤقتاً ({exc})، يمكنك الدخول للقاعة الآن.")
 
+            st.session_state["entry_unlocked"] = True
+
             safe_url_attr = html.escape(entry_url, quote=True)
-            safe_url_js = json.dumps(entry_url)
+            safe_url_js = json.dumps(entry_url).replace("</", "<\\/")
             st.markdown(
                 f"""
             <meta http-equiv="refresh" content="0; url={safe_url_attr}">
@@ -395,9 +461,14 @@ def render(time_state, baghdad_tz, is_testing=False):
             """,
                 unsafe_allow_html=True,
             )
-
             st.info(f"⏳ جاري فتح {entry_platform}، يرجى الانتظار...")
-            st.link_button(f"🔗 اضغط هنا إذا لم يفتح {entry_platform} تلقائياً", entry_url, use_container_width=True)
+
+        if st.session_state.get("entry_unlocked", False):
+            st.link_button(
+                f"🔗 افتح قاعة {entry_platform} الآن (اضغط هنا إذا لم تفتح تلقائياً)",
+                entry_url,
+                use_container_width=True,
+            )
             st.caption(
                 "💡 ملاحظة لمستخدمي الموبايل فقط: إذا فتحت البوابة من داخل تطبيق الإيميل ولم يُفتح الرابط تلقائياً، "
                 "اضغط (⋮) بالأعلى واختر «فتح في المتصفح» واستخدم متصفح جوجل كروم (Chrome) حصراً."
