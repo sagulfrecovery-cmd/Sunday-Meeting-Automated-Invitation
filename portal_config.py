@@ -16,6 +16,9 @@ ROOM_LOCK_MINUTES = 20
 TTL_MEETINGS_DATA = 3600
 TTL_REGISTERED_EMAILS = 600
 TTL_TODAYS_ATTENDEES = 60
+TTL_SCHEDULE = 300
+TTL_CRUCIBLE_CONFIG = 300
+TTL_CRUCIBLE_BOOKINGS = 30
 
 # Retry settings for Google Sheets API (429 / transient errors)
 API_MAX_RETRIES = 3
@@ -33,12 +36,115 @@ ATTENDANCE_TAB_NAME = "Attendance"
 REMOVAL_LOG_TAB_NAME = "Removal Log"
 REMOVAL_LOG_HEADERS = ["Timestamp", "Email Address", "Source"]
 
+SCHEDULE_TAB_NAME = "Schedule"
+SCHEDULE_HEADERS = [
+    "Date",
+    "Hijri_Date",
+    "Holiday_Note",
+    "Session_Type",
+    "Display_Title",
+    "Reading_Details",
+    "Duration",
+    "Service_Quarter",
+]
+
+CRUCIBLE_BOOKINGS_TAB_NAME = "Crucible_Bookings"
+CRUCIBLE_BOOKINGS_HEADERS = [
+    "Crucible_Date",
+    "Timestamp",
+    "Email",
+    "Member_Name",
+    "Role",
+    "Priority",
+    "Status",
+    "Notes",
+]
+
+CRUCIBLE_CONFIG_TAB_NAME = "Crucible_Config"
+
 COLUMN_ALIASES = {
     "email": ["Email Address", "Email", "البريد الإلكتروني", "الإيميل"],
+    "absences": ["Absences", "الغيابات"],
     "timestamp": ["Timestamp", "طابع زمني", "التاريخ"],
+    "meeting_link": ["Meeting Link", "Zoom Link", "رابط الاجتماع"],
+    "parallel_link": ["Parallel Meeting Link", "Parallel Zoom Link", "رابط الاجتماع الموازي"],
 }
 
 LEGAL_ADULT_PLEDGE_RECORD = "أتعهد إني بالغ قانونيا حسب قوانين بلد الإقامة"
+
+# ==========================================
+# 🔥 CRUCIBLE DEFAULTS, ROLES & SESSION TYPES
+# ==========================================
+CRUCIBLE_DEFAULTS = {
+    "MAX_SPEAKERS_TOTAL": 5,
+    "MIN_EVALUATORS_1Y": 3,
+    "MAX_SPEAKERS_6M": 2,
+    "MAX_LISTENERS": 10,
+    "ALLOW_FOLLOWUP_TRACK": True,
+    "BOOKING_OPEN_DAYS_BEFORE": 30,
+    "PARALLEL_ZOOM_ENABLED": True,
+    "CRUCIBLE_START_TIME_UTC": "18:00",
+    "CRUCIBLE_PART_MINUTES": 60,
+    "MEET_TITLE_PREFIX": "لقاء الأحد",
+    "OVERRIDE_FOR_DATE": "",
+    "MEET_LINK_1_OVERRIDE": "",
+    "MEET_LINK_2_OVERRIDE": "",
+    "CRUCIBLE_GUIDE_URL": "",
+}
+
+CRUCIBLE_ROLE_LABELS = {
+    "SPEAKER_1Y": "🎙️ متحدث ومُقيِّم (رصانة سنة كاملة+ وموجّه)",
+    "SPEAKER_6M": "🎙️ متحدث (رصانة 6 أشهر+ وموجّه)",
+    "LISTENER": "🎧 مستمع صامت (رصانة 3 أشهر+ وموجّه)",
+    "FOLLOWUP": "🔁 متابعة الشهر السابق (أول 15 دقيقة — لمتحدثي الجلسة الماضية)",
+}
+
+CRUCIBLE_STATUS_LABELS = {
+    "CONFIRMED": "✅ مؤكد",
+    "WAITLIST": "⏳ قائمة الاحتياط",
+    "CANCELLED": "❌ ملغى",
+}
+
+SUNDAY_SESSION_TYPES = [
+    "STEP_1",
+    "STEP_10",
+    "LITERATURE",
+    "CRUCIBLE",
+    "BUSINESS",
+    "GULF_DAY",
+    "CANCELLED",
+]
+
+SUNDAY_SESSION_LABELS = {
+    "STEP_1": "تطبيق الخطوة الأولى",
+    "STEP_10": "تطبيق الخطوة العاشرة",
+    "LITERATURE": "دراسة الأدبيات",
+    "CRUCIBLE": "بوتقة التعافي",
+    "BUSINESS": "اجتماع العمل",
+    "GULF_DAY": "يوم الخليج",
+    "CANCELLED": "اجتماع ملغى",
+    "REGULAR": "اجتماع الأحد",
+}
+
+SUNDAY_DEFAULT_TITLES = {
+    "STEP_1": "اجتماع تطبيق الخطوة الأولى",
+    "STEP_10": "اجتماع تطبيق الخطوة العاشرة",
+    "LITERATURE": "اجتماع دراسة الأدبيات",
+    "CRUCIBLE": "اجتماع بوتقة التعافي",
+    "BUSINESS": "اجتماع العمل",
+    "GULF_DAY": "يوم الخليج",
+    "CANCELLED": "اجتماع ملغى",
+}
+
+SUNDAY_DEFAULT_READINGS = {
+    "STEP_1": "تُقرأ أسئلة جرد الشهوة الباطنة الـ 18 (تطبيق الخطوة الأولى)",
+    "STEP_10": "تُقرأ الخطوة العاشرة كاملة من الكتاب الكبير مع مشاركة حيّة حول العيوب الأربعة",
+    "LITERATURE": "قراءة متسلسلة من الكتاب المختار حالياً من قِبل المجموعة حتى إنهائه",
+    "CRUCIBLE": "جلسة خاصة بالتسجيل المسبق عبر Google Meet (ساعتان) — مع إتاحة قاعة للاجتماع الموازي وإعفاء الغياب",
+    "BUSINESS": "اجتماع العمل الربع سنوي لضمير المجموعة وتحديث الخدمة",
+    "GULF_DAY": "اجتماع غير تقليدي للاحتفال بتأسيس زمالة الخليج والتحول من اجتماع إلى مجموعة",
+    "CANCELLED": "الاجتماع ملغى لهذا الأسبوع مع إعفاء تام من الغياب",
+}
 
 # ==========================================
 # ⏰ SINGLE SOURCE OF TRUTH: MEETING SCHEDULES (BAGHDAD TIME)
