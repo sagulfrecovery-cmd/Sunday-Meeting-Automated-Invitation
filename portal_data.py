@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta
 import math
+import threading
 import time
 
 import gspread
@@ -11,7 +12,16 @@ import portal_config
 
 
 # ==========================================
-# 🛡️ RETRY, DATE & HEADER RESOLUTION HELPERS
+# 🔒 IN-PROCESS MUTEX & CHECK-IN DEDUPE CACHE
+# ==========================================
+# Serializes concurrent double-clicks / multi-tab writes within the Streamlit server process
+# and avoids clearing global Sheets read caches on every single check-in during rush hour.
+_WRITE_LOCK = threading.Lock()
+_RECORDED_CHECKINS = {}  # {(target_sheet_id, date_str): set(canonical_emails)}
+
+
+# ==========================================
+# 🛡️ RETRY, EMAIL, DATE & HEADER HELPERS
 # ==========================================
 def _is_retryable_error(exc):
     """Return True only for transient rate-limit or network errors."""
@@ -62,6 +72,47 @@ def _update_range_compat(ws, range_a1, values_2d, value_input_option="RAW"):
             value_input_option=value_input_option,
         )
     )
+
+
+def is_valid_email_format(email_str):
+    """Lightweight client-side email syntax validation to block junk before any Sheets API call."""
+    em = str(email_str or "").strip()
+    if not em or " " in em or em.count("@") != 1:
+        return False
+    local, domain = em.split("@", 1)
+    return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
+
+
+def canonicalize_email(email_str):
+    """
+    Normalize an email for duplicate detection:
+      - Lowercase and strip whitespace.
+      - For gmail.com / googlemail.com, strip dots and '+alias' in the local part
+        so 'a.b+1@gmail.com' and 'ab@gmail.com' resolve to the same canonical identity.
+    """
+    em = str(email_str or "").strip().lower()
+    if not em or "@" not in em:
+        return em
+    local, domain = em.split("@", 1)
+    if domain in ("gmail.com", "googlemail.com"):
+        local = local.split("+", 1)[0].replace(".", "")
+        domain = "gmail.com"
+    return f"{local}@{domain}"
+
+
+def is_email_in_list(email_str, email_list):
+    """Return True if email_str matches any entry in email_list (case- & Gmail-alias-aware)."""
+    target_canon = canonicalize_email(email_str)
+    if not target_canon:
+        return False
+    return any(canonicalize_email(e) == target_canon for e in (email_list or []))
+
+
+def _prune_old_checkin_cache(keep_date_str):
+    """Prevent unbounded memory growth by keeping only today's check-in buckets."""
+    stale_keys = [k for k in list(_RECORDED_CHECKINS.keys()) if k[1] != keep_date_str]
+    for k in stale_keys:
+        _RECORDED_CHECKINS.pop(k, None)
 
 
 def normalize_iso_date(value):
@@ -402,33 +453,57 @@ def get_sunday_sheet_id(meetings_data):
 # ==========================================
 # 📥 ATTENDANCE & REGISTRATION READS
 # ==========================================
+def _extract_todays_attendees_from_rows(records, today_date_str):
+    """Extract raw lowercase and canonical attendee sets for today_date_str from Attendance rows."""
+    raw_set = set()
+    canon_set = set()
+    if not records or len(records) < 2:
+        return raw_set, canon_set
+
+    header_row = records[0]
+    ts_idx = resolve_column_index_0based(header_row, "timestamp", fallback_idx=0)
+    email_idx = resolve_column_index_0based(header_row, "email", fallback_idx=1)
+
+    for row in records[1:]:
+        if len(row) > max(ts_idx, email_idx):
+            row_time = str(row[ts_idx]).strip()
+            row_email = str(row[email_idx]).strip().lower()
+            if not row_email or row_email == "nan":
+                continue
+            matches_today = row_time.startswith(today_date_str)
+            if not matches_today:
+                parsed_ts = pd.to_datetime(row_time, errors="coerce")
+                matches_today = pd.notna(parsed_ts) and parsed_ts.strftime("%Y-%m-%d") == today_date_str
+            if matches_today:
+                raw_set.add(row_email)
+                canon_set.add(canonicalize_email(row_email))
+    return raw_set, canon_set
+
+
 @st.cache_data(ttl=portal_config.TTL_TODAYS_ATTENDEES)
-def get_todays_attendees(target_sheet_id, today_date_str):
-    """Return a cached set of lowercase emails who checked in on today_date_str (never caches API errors)."""
+def _fetch_todays_attendees_from_sheet(target_sheet_id, today_date_str):
+    """
+    Cached lightweight read of the top 150 rows of Attendance (newest rows are always inserted at row 2).
+    Never caches transient API errors.
+    """
     client = get_google_client()
     target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
     attendance_tab = _get_attendance_tab(target_db)
-    records = safe_execute(lambda: attendance_tab.get_all_values())
+    records = safe_execute(lambda: attendance_tab.get("A1:B150"))
+    raw_set, canon_set = _extract_todays_attendees_from_rows(records, today_date_str)
+    return raw_set | canon_set
 
-    attended_emails = set()
-    if records and len(records) > 1:
-        header_row = records[0]
-        ts_idx = resolve_column_index_0based(header_row, "timestamp", fallback_idx=0)
-        email_idx = resolve_column_index_0based(header_row, "email", fallback_idx=1)
 
-        for row in records[1:]:
-            if len(row) > max(ts_idx, email_idx):
-                row_time = str(row[ts_idx]).strip()
-                row_email = str(row[email_idx]).strip().lower()
-                if not row_email or row_email == "nan":
-                    continue
-                if row_time.startswith(today_date_str):
-                    attended_emails.add(row_email)
-                else:
-                    parsed_ts = pd.to_datetime(row_time, errors="coerce")
-                    if pd.notna(parsed_ts) and parsed_ts.strftime("%Y-%m-%d") == today_date_str:
-                        attended_emails.add(row_email)
-    return attended_emails
+def get_todays_attendees(target_sheet_id, today_date_str):
+    """
+    Return the union of cached sheet attendees and the live in-process check-in set.
+    Avoids invalidating the global read cache on every check-in during the 20-minute rush.
+    """
+    sheet_id = str(target_sheet_id).strip()
+    sheet_set = set(_fetch_todays_attendees_from_sheet(sheet_id, today_date_str))
+    with _WRITE_LOCK:
+        mem_set = set(_RECORDED_CHECKINS.get((sheet_id, today_date_str), set()))
+    return sheet_set | mem_set
 
 
 @st.cache_data(ttl=portal_config.TTL_REGISTERED_EMAILS)
@@ -449,9 +524,9 @@ def get_live_registered_emails(target_sheet_id):
 
 
 def get_sunday_member_status(target_sheet_id, email_to_check, max_absences=4):
-    """Live check of Sunday Registration membership and absence suspension status (header-safe)."""
-    clean_email = str(email_to_check or "").strip().lower()
-    if not clean_email:
+    """Live check of Sunday Registration membership and absence suspension status (canonical & header-safe)."""
+    target_canon = canonicalize_email(email_to_check)
+    if not target_canon:
         return {"registered": False, "absences": 0, "is_active": False, "max_absences": int(max_absences)}
 
     client = get_google_client()
@@ -467,7 +542,7 @@ def get_sunday_member_status(target_sheet_id, email_to_check, max_absences=4):
 
     for row in values[1:]:
         em = str(row[email_idx]).strip().lower() if email_idx is not None and len(row) > email_idx else ""
-        if em == clean_email:
+        if canonicalize_email(em) == target_canon:
             absences = _parse_int(row[abs_idx], 0) if (abs_idx is not None and len(row) > abs_idx) else 0
             return {
                 "registered": True,
@@ -693,6 +768,8 @@ def evaluate_crucible_allocation(
     allow_followup = bool(crucible_cfg.get("ALLOW_FOLLOWUP_TRACK", True))
     effective_max_6m = min(max_speakers_6m, max(0, max_speakers_total - min_evaluators_1y))
 
+    prev_canon_set = {canonicalize_email(e) for e in (prev_speakers_set or set())}
+
     active_rows = []
     for r in bookings_for_date:
         st_val = str(r.get("Status", "")).strip().upper()
@@ -702,37 +779,37 @@ def evaluate_crucible_allocation(
         role = str(r.get("Role", "")).strip().upper()
         if not em or "@" not in em or role not in ("SPEAKER_1Y", "SPEAKER_6M", "LISTENER", "FOLLOWUP"):
             continue
+        em_canon = canonicalize_email(em)
         prio = str(r.get("Priority", "")).strip().upper()
         if role in ("SPEAKER_1Y", "SPEAKER_6M"):
-            prio = "P2" if (em in prev_speakers_set or prio == "P2") else "P1"
+            prio = "P2" if (em_canon in prev_canon_set or prio == "P2") else "P1"
         else:
             prio = "P1"
         item = dict(r)
         item["Email"] = em
+        item["_canon"] = em_canon
         item["Role"] = role
         item["computed_priority"] = prio
         active_rows.append(item)
 
-    # Deduplicate: max one active FOLLOWUP per email, and max one active MAIN track (speaker/listener) per email.
-    # Speaker role takes precedence over Listener if an email somehow has both rows active.
     role_precedence = {"SPEAKER_1Y": 0, "SPEAKER_6M": 1, "LISTENER": 2}
     followup_seen = set()
-    main_by_email = {}
+    main_by_canon = {}
     deduped_followup = []
 
     for item in active_rows:
         if item["Role"] == "FOLLOWUP":
-            if item["Email"] not in followup_seen:
-                followup_seen.add(item["Email"])
+            if item["_canon"] not in followup_seen:
+                followup_seen.add(item["_canon"])
                 deduped_followup.append(item)
         else:
-            existing = main_by_email.get(item["Email"])
+            existing = main_by_canon.get(item["_canon"])
             if existing is None:
-                main_by_email[item["Email"]] = item
+                main_by_canon[item["_canon"]] = item
             elif role_precedence[item["Role"]] < role_precedence[existing["Role"]]:
-                main_by_email[item["Email"]] = item
+                main_by_canon[item["_canon"]] = item
 
-    deduped_main = list(main_by_email.values())
+    deduped_main = list(main_by_canon.values())
 
     def _sort_key(item):
         return (0 if item["computed_priority"] == "P1" else 1, item["row_num"])
@@ -751,43 +828,39 @@ def evaluate_crucible_allocation(
 
     confirmed_1y = []
     confirmed_6m = []
-    confirmed_emails_main = set()
+    confirmed_canons_main = set()
 
-    # Pass 1: Protect minimum 1Y+ evaluators
     for item in eligible_1y:
         if len(confirmed_1y) < min_evaluators_1y and (len(confirmed_1y) + len(confirmed_6m)) < max_speakers_total:
             confirmed_1y.append(item)
-            confirmed_emails_main.add(item["Email"])
+            confirmed_canons_main.add(item["_canon"])
 
-    # Pass 2: Fill remaining speaker seats honoring effective_max_6m
-    leftover_speakers = [x for x in eligible_1y if x["Email"] not in confirmed_emails_main] + [
-        x for x in eligible_6m if x["Email"] not in confirmed_emails_main
+    leftover_speakers = [x for x in eligible_1y if x["_canon"] not in confirmed_canons_main] + [
+        x for x in eligible_6m if x["_canon"] not in confirmed_canons_main
     ]
     leftover_speakers.sort(key=_sort_key)
 
     for item in leftover_speakers:
         if len(confirmed_1y) + len(confirmed_6m) >= max_speakers_total:
             break
-        if item["Email"] in confirmed_emails_main:
+        if item["_canon"] in confirmed_canons_main:
             continue
         if item["Role"] == "SPEAKER_6M":
             if len(confirmed_6m) < effective_max_6m:
                 confirmed_6m.append(item)
-                confirmed_emails_main.add(item["Email"])
+                confirmed_canons_main.add(item["_canon"])
         else:
             confirmed_1y.append(item)
-            confirmed_emails_main.add(item["Email"])
+            confirmed_canons_main.add(item["_canon"])
 
-    # Listeners (capped at max_listeners)
     confirmed_listeners = []
     for item in cand_listeners:
-        if item["Email"] in confirmed_emails_main:
+        if item["_canon"] in confirmed_canons_main:
             continue
         if len(confirmed_listeners) < max_listeners:
             confirmed_listeners.append(item)
-            confirmed_emails_main.add(item["Email"])
+            confirmed_canons_main.add(item["_canon"])
 
-    # Follow-up track (independent outside the 15 main seats)
     confirmed_followup = cand_followup if allow_followup else []
 
     confirmed_row_nums = {
@@ -830,38 +903,83 @@ def evaluate_crucible_allocation(
 
 
 # ==========================================
-# ✍️ CHECK-IN, REGISTRATION & CRUCIBLE WRITES
+# ✍️ CHECK-IN, REGISTRATION & CRUCIBLE WRITES (DEDUPLICATED & QUOTA-SAFE)
 # ==========================================
 def record_attendance_checkin(target_sheet_id, user_email, baghdad_tz):
-    """Record a member's check-in timestamp in Baghdad time and invalidate today's attendance cache."""
-    baghdad_time = datetime.now(baghdad_tz).strftime("%Y-%m-%d %H:%M:%S")
-    client = get_google_client()
-    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
-    attendance_tab = _get_attendance_tab(target_db)
-    safe_execute(lambda: attendance_tab.insert_row([baghdad_time, user_email], index=2))
-    get_todays_attendees.clear()
+    """
+    Record a member's check-in timestamp ONCE per day (Option A: stops duplicate rows while
+    keeping Re-join seamless and protecting Google Sheets quota during rush hour).
+    Returns True if a new row was written, False if already checked in today.
+    """
+    sheet_id = str(target_sheet_id).strip()
+    clean_email = str(user_email or "").strip().lower()
+    canon_email = canonicalize_email(clean_email)
+    now_bg = datetime.now(baghdad_tz)
+    today_date_str = now_bg.strftime("%Y-%m-%d")
+    baghdad_time = now_bg.strftime("%Y-%m-%d %H:%M:%S")
+    bucket_key = (sheet_id, today_date_str)
+
+    with _WRITE_LOCK:
+        _prune_old_checkin_cache(today_date_str)
+        mem_set = _RECORDED_CHECKINS.setdefault(bucket_key, set())
+
+        # Fast-path: already recorded in this server process today -> 0 Sheets API calls!
+        if canon_email in mem_set or clean_email in mem_set:
+            return False
+
+        client = get_google_client()
+        target_db = safe_execute(lambda: client.open_by_key(sheet_id))
+        attendance_tab = _get_attendance_tab(target_db)
+
+        # Lightweight live check of top 150 rows (newest rows are always at row 2)
+        recent_rows = safe_execute(lambda: attendance_tab.get("A1:B150"))
+        raw_today, canon_today = _extract_todays_attendees_from_rows(recent_rows, today_date_str)
+        mem_set.update(raw_today)
+        mem_set.update(canon_today)
+
+        if canon_email in canon_today or clean_email in raw_today:
+            return False
+
+        safe_execute(lambda: attendance_tab.insert_row([baghdad_time, clean_email], index=2, value_input_option="RAW"))
+        mem_set.add(clean_email)
+        mem_set.add(canon_email)
+        return True
 
 
 def register_member_email(target_sheet_id, user_email, baghdad_tz):
-    """Insert a new member registration row into Registration and invalidate the email cache."""
-    client = get_google_client()
-    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
-    reg_tab = safe_execute(lambda: target_db.worksheet(portal_config.REGISTRATION_TAB_NAME))
+    """
+    Atomically verify and insert a new member into Registration (serialized via _WRITE_LOCK
+    with canonical Gmail duplicate check).
+    Returns dict: {"registered": bool, "already_exists": bool, "email": str}.
+    """
+    sheet_id = str(target_sheet_id).strip()
+    clean_email = str(user_email or "").strip().lower()
+    canon_email = canonicalize_email(clean_email)
 
-    now_bg = datetime.now(baghdad_tz)
-    baghdad_time = (
-        f"{now_bg.month}/{now_bg.day}/{now_bg.year} "
-        f"{now_bg.hour}:{now_bg.minute:02d}:{now_bg.second:02d}"
-    )
+    with _WRITE_LOCK:
+        client = get_google_client()
+        target_db = safe_execute(lambda: client.open_by_key(sheet_id))
+        reg_tab = safe_execute(lambda: target_db.worksheet(portal_config.REGISTRATION_TAB_NAME))
 
-    safe_execute(
-        lambda: reg_tab.insert_row(
-            [baghdad_time, user_email, portal_config.LEGAL_ADULT_PLEDGE_RECORD, 0],
-            index=2,
-            value_input_option="USER_ENTERED",
+        existing_emails = _extract_registered_emails_from_tab(reg_tab)
+        if any(canonicalize_email(e) == canon_email for e in existing_emails):
+            return {"registered": False, "already_exists": True, "email": clean_email}
+
+        now_bg = datetime.now(baghdad_tz)
+        baghdad_time = (
+            f"{now_bg.month}/{now_bg.day}/{now_bg.year} "
+            f"{now_bg.hour}:{now_bg.minute:02d}:{now_bg.second:02d}"
         )
-    )
-    get_cached_registered_emails.clear()
+
+        safe_execute(
+            lambda: reg_tab.insert_row(
+                [baghdad_time, clean_email, portal_config.LEGAL_ADULT_PLEDGE_RECORD, 0],
+                index=2,
+                value_input_option="USER_ENTERED",
+            )
+        )
+        get_cached_registered_emails.clear()
+        return {"registered": True, "already_exists": False, "email": clean_email}
 
 
 def _ensure_crucible_bookings_tab(target_db):
@@ -891,26 +1009,27 @@ def submit_crucible_booking(
     baghdad_tz,
 ):
     """
-    Append a Crucible booking at the bottom of Crucible_Bookings (preserves FCFS row_num ordering
-    expected by sunday_crucible.py). Uses RAW input so YYYY-MM-DD remains plain text.
+    Append a Crucible booking at the bottom of Crucible_Bookings (serialized via _WRITE_LOCK
+    to preserve FCFS row_num ordering). Uses RAW input so YYYY-MM-DD remains plain text.
     """
-    client = get_google_client()
-    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
-    ws = _ensure_crucible_bookings_tab(target_db)
+    with _WRITE_LOCK:
+        client = get_google_client()
+        target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+        ws = _ensure_crucible_bookings_tab(target_db)
 
-    now_str = datetime.now(baghdad_tz).strftime("%Y-%m-%d %H:%M:%S")
-    row_values = [
-        normalize_iso_date(crucible_date),
-        now_str,
-        str(email).strip().lower(),
-        str(member_name or "").strip(),
-        str(role).strip().upper(),
-        str(priority).strip().upper(),
-        str(status).strip().upper(),
-        str(notes or "").strip()[:250],
-    ]
-    safe_execute(lambda: ws.append_row(row_values, value_input_option="RAW"))
-    get_crucible_bookings_records.clear()
+        now_str = datetime.now(baghdad_tz).strftime("%Y-%m-%d %H:%M:%S")
+        row_values = [
+            normalize_iso_date(crucible_date),
+            now_str,
+            str(email).strip().lower(),
+            str(member_name or "").strip(),
+            str(role).strip().upper(),
+            str(priority).strip().upper(),
+            str(status).strip().upper(),
+            str(notes or "").strip()[:250],
+        ]
+        safe_execute(lambda: ws.append_row(row_values, value_input_option="RAW"))
+        get_crucible_bookings_records.clear()
 
 
 def cancel_crucible_booking(target_sheet_id, crucible_date, email, role=None):
@@ -919,44 +1038,45 @@ def cancel_crucible_booking(target_sheet_id, crucible_date, email, role=None):
     Returns number of rows updated.
     """
     norm_date = normalize_iso_date(crucible_date)
-    clean_email = str(email or "").strip().lower()
+    target_canon = canonicalize_email(email)
     target_role = str(role).strip().upper() if role else None
 
-    client = get_google_client()
-    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
-    try:
-        ws = safe_execute(lambda: target_db.worksheet(portal_config.CRUCIBLE_BOOKINGS_TAB_NAME))
-    except gspread.exceptions.WorksheetNotFound:
-        return 0
+    with _WRITE_LOCK:
+        client = get_google_client()
+        target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+        try:
+            ws = safe_execute(lambda: target_db.worksheet(portal_config.CRUCIBLE_BOOKINGS_TAB_NAME))
+        except gspread.exceptions.WorksheetNotFound:
+            return 0
 
-    values = safe_execute(lambda: ws.get_all_values())
-    if not values or len(values) < 2:
-        return 0
+        values = safe_execute(lambda: ws.get_all_values())
+        if not values or len(values) < 2:
+            return 0
 
-    headers = [str(h).strip() for h in values[0]]
-    if "Status" not in headers or "Email" not in headers or "Crucible_Date" not in headers:
-        return 0
+        headers = [str(h).strip() for h in values[0]]
+        if "Status" not in headers or "Email" not in headers or "Crucible_Date" not in headers:
+            return 0
 
-    d_idx = headers.index("Crucible_Date")
-    e_idx = headers.index("Email")
-    r_idx = headers.index("Role") if "Role" in headers else None
-    s_idx = headers.index("Status")
+        d_idx = headers.index("Crucible_Date")
+        e_idx = headers.index("Email")
+        r_idx = headers.index("Role") if "Role" in headers else None
+        s_idx = headers.index("Status")
 
-    cells = []
-    for row_num, row_vals in enumerate(values[1:], start=2):
-        b_date = normalize_iso_date(row_vals[d_idx] if d_idx < len(row_vals) else "")
-        b_email = (row_vals[e_idx] if e_idx < len(row_vals) else "").strip().lower()
-        b_role = (row_vals[r_idx] if r_idx is not None and r_idx < len(row_vals) else "").strip().upper()
-        b_status = (row_vals[s_idx] if s_idx < len(row_vals) else "").strip().upper()
+        cells = []
+        for row_num, row_vals in enumerate(values[1:], start=2):
+            b_date = normalize_iso_date(row_vals[d_idx] if d_idx < len(row_vals) else "")
+            b_email = (row_vals[e_idx] if e_idx < len(row_vals) else "").strip().lower()
+            b_role = (row_vals[r_idx] if r_idx is not None and r_idx < len(row_vals) else "").strip().upper()
+            b_status = (row_vals[s_idx] if s_idx < len(row_vals) else "").strip().upper()
 
-        if b_date == norm_date and b_email == clean_email and b_status != "CANCELLED":
-            if target_role is None or b_role == target_role:
-                cells.append(gspread.Cell(row=row_num, col=s_idx + 1, value="CANCELLED"))
+            if b_date == norm_date and canonicalize_email(b_email) == target_canon and b_status != "CANCELLED":
+                if target_role is None or b_role == target_role:
+                    cells.append(gspread.Cell(row=row_num, col=s_idx + 1, value="CANCELLED"))
 
-    if cells:
-        safe_execute(lambda: ws.update_cells(cells, value_input_option="RAW"))
-        get_crucible_bookings_records.clear()
-    return len(cells)
+        if cells:
+            safe_execute(lambda: ws.update_cells(cells, value_input_option="RAW"))
+            get_crucible_bookings_records.clear()
+        return len(cells)
 
 
 # ==========================================
@@ -1273,20 +1393,23 @@ def admin_update_booking_row(target_sheet_id, row_num, new_priority, new_status,
 
 
 def clear_all_portal_caches():
-    """Clear all Streamlit data caches (used by Admin panel after manual updates)."""
+    """Clear all Streamlit data caches and in-process check-in memory."""
     get_meetings_data.clear()
     get_cached_registered_emails.clear()
-    get_todays_attendees.clear()
+    _fetch_todays_attendees_from_sheet.clear()
     get_sunday_schedule_records.clear()
     load_crucible_config.clear()
     get_crucible_bookings_records.clear()
+    with _WRITE_LOCK:
+        _RECORDED_CHECKINS.clear()
 
 
 # ==========================================
 # 🗑️ SUNDAY REMOVAL LOG & ACCOUNT SELF-DELETION
 # ==========================================
 def get_latest_sunday_removal(sun_db, email_to_check):
-    """Return the most recent removal datetime (naive Baghdad time) from Removal Log, or None."""
+    """Return the most recent removal datetime (naive Baghdad time) from Removal Log, or None (canonical-aware)."""
+    target_canon = canonicalize_email(email_to_check)
     try:
         log_tab = safe_execute(lambda: sun_db.worksheet(portal_config.REMOVAL_LOG_TAB_NAME))
         rows = safe_execute(lambda: log_tab.get_all_values())
@@ -1299,7 +1422,7 @@ def get_latest_sunday_removal(sun_db, email_to_check):
 
         latest_dt = None
         for row in rows[1:]:
-            if len(row) > max(ts_idx, email_idx) and str(row[email_idx]).strip().lower() == email_to_check:
+            if len(row) > max(ts_idx, email_idx) and canonicalize_email(row[email_idx]) == target_canon:
                 ts = pd.to_datetime(str(row[ts_idx]).strip(), errors="coerce")
                 if pd.notna(ts):
                     ts_naive = ts.to_pydatetime().replace(tzinfo=None)
@@ -1345,6 +1468,7 @@ def log_sunday_self_removal(sun_db, deleted_email, baghdad_tz):
 
 def _cancel_upcoming_crucible_for_deleted_member(sun_db, deleted_email, today_iso):
     """Silently cancel upcoming Crucible bookings when a Sunday member deletes their account."""
+    target_canon = canonicalize_email(deleted_email)
     try:
         ws = safe_execute(lambda: sun_db.worksheet(portal_config.CRUCIBLE_BOOKINGS_TAB_NAME))
         values = safe_execute(lambda: ws.get_all_values())
@@ -1361,7 +1485,7 @@ def _cancel_upcoming_crucible_for_deleted_member(sun_db, deleted_email, today_is
             b_date = normalize_iso_date(row_vals[d_idx] if d_idx < len(row_vals) else "")
             b_email = (row_vals[e_idx] if e_idx < len(row_vals) else "").strip().lower()
             b_status = (row_vals[s_idx] if s_idx < len(row_vals) else "").strip().upper()
-            if b_email == deleted_email and b_date >= today_iso and b_status != "CANCELLED":
+            if canonicalize_email(b_email) == target_canon and b_date >= today_iso and b_status != "CANCELLED":
                 cells.append(gspread.Cell(row=row_num, col=s_idx + 1, value="CANCELLED"))
         if cells:
             safe_execute(lambda: ws.update_cells(cells, value_input_option="RAW"))
@@ -1372,59 +1496,63 @@ def _cancel_upcoming_crucible_for_deleted_member(sun_db, deleted_email, today_is
 
 def delete_email_from_all_meetings(delete_email, baghdad_tz):
     """
-    Delete delete_email from Registration across all configured meetings, log Sunday removals,
-    and cancel any upcoming Crucible bookings.
+    Delete delete_email (and any canonical Gmail alias) from Registration across all configured
+    meetings, log Sunday removals, and cancel any upcoming Crucible bookings.
     Returns dict: {"deleted_from_any": bool, "warnings": list[str]}.
     """
-    client = get_google_client()
-    meetings_data_del = get_meetings_data()
-    deleted_from_any = False
-    warnings = []
-    seen_targets = set()
-    today_iso = datetime.now(baghdad_tz).strftime("%Y-%m-%d")
+    clean_delete = str(delete_email or "").strip().lower()
+    target_canon = canonicalize_email(clean_delete)
 
-    if meetings_data_del.empty or "Meeting Day" not in meetings_data_del.columns:
-        return {"deleted_from_any": False, "warnings": []}
+    with _WRITE_LOCK:
+        client = get_google_client()
+        meetings_data_del = get_meetings_data()
+        deleted_from_any = False
+        warnings = []
+        seen_targets = set()
+        today_iso = datetime.now(baghdad_tz).strftime("%Y-%m-%d")
 
-    for _, row_info in meetings_data_del.iterrows():
-        meeting_day = str(row_info.get("Meeting Day", "")).strip()
-        target_id_del = str(row_info.get("Target Sheet ID", "")).strip()
-        if not target_id_del or target_id_del in seen_targets:
-            continue
-        seen_targets.add(target_id_del)
+        if meetings_data_del.empty or "Meeting Day" not in meetings_data_del.columns:
+            return {"deleted_from_any": False, "warnings": []}
 
-        try:
-            target_db_del = safe_execute(lambda tid=target_id_del: client.open_by_key(tid))
-            reg_tab_del = safe_execute(
-                lambda d=target_db_del: d.worksheet(portal_config.REGISTRATION_TAB_NAME)
-            )
+        for _, row_info in meetings_data_del.iterrows():
+            meeting_day = str(row_info.get("Meeting Day", "")).strip()
+            target_id_del = str(row_info.get("Target Sheet ID", "")).strip()
+            if not target_id_del or target_id_del in seen_targets:
+                continue
+            seen_targets.add(target_id_del)
 
-            header_row = safe_execute(lambda t=reg_tab_del: t.row_values(1))
-            email_col_1based = resolve_column_index_0based(header_row, "email", fallback_idx=1) + 1
-            emails_col = safe_execute(lambda t=reg_tab_del, c=email_col_1based: t.col_values(c))
+            try:
+                target_db_del = safe_execute(lambda tid=target_id_del: client.open_by_key(tid))
+                reg_tab_del = safe_execute(
+                    lambda d=target_db_del: d.worksheet(portal_config.REGISTRATION_TAB_NAME)
+                )
 
-            rows_to_delete = [
-                idx
-                for idx, val in enumerate(emails_col[1:], start=2)
-                if str(val).strip().lower() == delete_email
-            ]
+                header_row = safe_execute(lambda t=reg_tab_del: t.row_values(1))
+                email_col_1based = resolve_column_index_0based(header_row, "email", fallback_idx=1) + 1
+                emails_col = safe_execute(lambda t=reg_tab_del, c=email_col_1based: t.col_values(c))
 
-            for row_num in reversed(rows_to_delete):
-                safe_execute(lambda t=reg_tab_del, r=row_num: t.delete_rows(r))
-                deleted_from_any = True
+                rows_to_delete = [
+                    idx
+                    for idx, val in enumerate(emails_col[1:], start=2)
+                    if canonicalize_email(val) == target_canon
+                ]
 
-            if rows_to_delete and meeting_day == "الأحد":
-                logged_ok, log_err = log_sunday_self_removal(target_db_del, delete_email, baghdad_tz)
-                if not logged_ok:
-                    warnings.append(f"تم الحذف بنجاح، لكن تعذر توثيق سجل الإزالة تلقائياً: {log_err}")
-                _cancel_upcoming_crucible_for_deleted_member(target_db_del, delete_email, today_iso)
-        except Exception:
-            continue
+                for row_num in reversed(rows_to_delete):
+                    safe_execute(lambda t=reg_tab_del, r=row_num: t.delete_rows(r))
+                    deleted_from_any = True
 
-    if deleted_from_any:
-        get_cached_registered_emails.clear()
+                if rows_to_delete and meeting_day == "الأحد":
+                    logged_ok, log_err = log_sunday_self_removal(target_db_del, clean_delete, baghdad_tz)
+                    if not logged_ok:
+                        warnings.append(f"تم الحذف بنجاح، لكن تعذر توثيق سجل الإزالة تلقائياً: {log_err}")
+                    _cancel_upcoming_crucible_for_deleted_member(target_db_del, clean_delete, today_iso)
+            except Exception:
+                continue
 
-    return {"deleted_from_any": deleted_from_any, "warnings": warnings}
+        if deleted_from_any:
+            get_cached_registered_emails.clear()
+
+        return {"deleted_from_any": deleted_from_any, "warnings": warnings}
 
 
 # ==========================================
@@ -1434,8 +1562,9 @@ def evaluate_sunday_eligibility(email_to_check, baghdad_tz):
     """
     Check whether email_to_check is already registered in Sunday, registered in Wednesday,
     and has attended >= 4 unique Wednesday sessions in the last 90 days (or post-removal).
-    Returns a structured status dictionary for tab_sunday.py.
+    Uses canonical Gmail matching to prevent duplicate registrations or Removal Log bypass.
     """
+    target_canon = canonicalize_email(email_to_check)
     client = get_google_client()
     meetings_data_all = get_meetings_data()
 
@@ -1449,7 +1578,7 @@ def evaluate_sunday_eligibility(email_to_check, baghdad_tz):
     sun_reg_tab = safe_execute(lambda: sun_db.worksheet(portal_config.REGISTRATION_TAB_NAME))
     sun_emails_clean = _extract_registered_emails_from_tab(sun_reg_tab)
 
-    if email_to_check in sun_emails_clean:
+    if is_email_in_list(email_to_check, sun_emails_clean):
         return {"status": "already_registered"}
 
     latest_removal_dt = get_latest_sunday_removal(sun_db, email_to_check)
@@ -1459,42 +1588,52 @@ def evaluate_sunday_eligibility(email_to_check, baghdad_tz):
     wed_reg_tab = safe_execute(lambda: wed_db.worksheet(portal_config.REGISTRATION_TAB_NAME))
     wed_reg_clean = _extract_registered_emails_from_tab(wed_reg_tab)
 
-    if email_to_check not in wed_reg_clean:
+    if not is_email_in_list(email_to_check, wed_reg_clean):
         return {
             "status": "not_in_wednesday",
             "latest_removal_dt": latest_removal_dt,
         }
 
     wed_att_tab = _get_attendance_tab(wed_db)
-    wed_records = safe_execute(lambda: wed_att_tab.get_all_records())
-    wed_df = pd.DataFrame(wed_records)
-
-    ts_col = resolve_column_name(wed_df.columns, "timestamp") if not wed_df.empty else None
-    if wed_df.empty or not ts_col:
+    wed_values = safe_execute(lambda: wed_att_tab.get_all_values())
+    if not wed_values or len(wed_values) < 2:
         return {"status": "no_attendance_records"}
 
-    email_col = resolve_column_name(wed_df.columns, "email")
-    if not email_col:
+    header_row = wed_values[0]
+    ts_idx = resolve_column_index_0based(header_row, "timestamp", fallback_idx=None)
+    email_idx = resolve_column_index_0based(header_row, "email", fallback_idx=None)
+    if ts_idx is None:
+        return {"status": "no_attendance_records"}
+    if email_idx is None:
         return {"status": "missing_email_column"}
 
-    user_att = wed_df[wed_df[email_col].astype(str).str.lower().str.strip() == email_to_check].copy()
-    parsed_ts = pd.to_datetime(user_att[ts_col], errors="coerce")
-    if getattr(parsed_ts.dt, "tz", None) is not None:
-        parsed_ts = parsed_ts.dt.tz_convert(portal_config.BAGHDAD_TZ_NAME).dt.tz_localize(None)
-    user_att["__parsed_ts"] = parsed_ts
+    matched_timestamps = []
+    for row in wed_values[1:]:
+        if len(row) > max(ts_idx, email_idx):
+            if canonicalize_email(row[email_idx]) == target_canon:
+                matched_timestamps.append(str(row[ts_idx]).strip())
 
-    cutoff_90 = datetime.now(baghdad_tz).replace(tzinfo=None) - timedelta(
-        days=portal_config.SUNDAY_ELIGIBILITY_LOOKBACK_DAYS
-    )
-
-    if latest_removal_dt is not None and latest_removal_dt > cutoff_90:
-        recent_att = user_att[user_att["__parsed_ts"] > latest_removal_dt]
-        counted_from_removal = True
+    if not matched_timestamps:
+        unique_days_count = 0
+        counted_from_removal = latest_removal_dt is not None
     else:
-        recent_att = user_att[user_att["__parsed_ts"] >= cutoff_90]
-        counted_from_removal = False
+        parsed_ts = pd.to_datetime(pd.Series(matched_timestamps), errors="coerce")
+        if getattr(parsed_ts.dt, "tz", None) is not None:
+            parsed_ts = parsed_ts.dt.tz_convert(portal_config.BAGHDAD_TZ_NAME).dt.tz_localize(None)
 
-    unique_days_count = int(recent_att["__parsed_ts"].dt.date.nunique())
+        cutoff_90 = datetime.now(baghdad_tz).replace(tzinfo=None) - timedelta(
+            days=portal_config.SUNDAY_ELIGIBILITY_LOOKBACK_DAYS
+        )
+
+        if latest_removal_dt is not None and latest_removal_dt > cutoff_90:
+            recent_ts = parsed_ts[parsed_ts > latest_removal_dt]
+            counted_from_removal = True
+        else:
+            recent_ts = parsed_ts[parsed_ts >= cutoff_90]
+            counted_from_removal = False
+
+        unique_days_count = int(recent_ts.dt.date.nunique())
+
     required = portal_config.SUNDAY_REQUIRED_WED_MEETINGS
 
     if unique_days_count >= required:
