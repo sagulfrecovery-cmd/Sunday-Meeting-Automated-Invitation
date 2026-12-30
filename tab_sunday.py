@@ -5,12 +5,15 @@ import portal_data
 
 
 def render(time_state, baghdad_tz):
-    """Render Tab 3: Sunday Closed Meeting Eligibility Check & Registration."""
+    """Render Tab 3: Sunday Closed Meeting Eligibility Check & Registration (canonical & duplicate-safe)."""
     gate_status = time_state["gate_status"]
     sun_open_dt = time_state["sun_open_dt"]
     required_meetings = portal_config.SUNDAY_REQUIRED_WED_MEETINGS
 
     st.markdown("#### 🔒 التسجيل المسبق لاجتماع الأحد (المغلق)")
+
+    if st.session_state.get("sun_flash_success"):
+        st.success(st.session_state.pop("sun_flash_success"))
 
     is_active_meeting_time = gate_status != "CLOSED"
 
@@ -54,6 +57,8 @@ def render(time_state, baghdad_tz):
         ):
             if not new_reg_email:
                 st.warning("يرجى إدخال البريد الإلكتروني أولاً.")
+            elif not portal_data.is_valid_email_format(new_reg_email):
+                st.warning("يرجى إدخال صيغة بريد إلكتروني صحيحة (مثل: name@example.com).")
             else:
                 with st.spinner("جاري فحص سجلات حضورك..."):
                     try:
@@ -130,6 +135,12 @@ def render(time_state, baghdad_tz):
             if not pledge_4_meetings:
                 st.caption("💡 ضع علامة (✓) على التعهد أعلاه لتفعيل زر التسجيل.")
             else:
+                registered_email = str(st.session_state.get("checked_email", "")).strip().lower()
+                if not portal_data.is_valid_email_format(registered_email):
+                    st.session_state["sun_eligibility_passed"] = False
+                    st.warning("يرجى إعادة فحص رصيد الحضور لبريدك الإلكتروني أولاً.")
+                    return
+
                 with st.spinner("جاري إضافتك لقائمة اجتماع الأحد..."):
                     try:
                         meetings_data_all = portal_data.get_meetings_data()
@@ -139,19 +150,27 @@ def render(time_state, baghdad_tz):
                             return
 
                         sun_sheet_id = str(sun_info["Target Sheet ID"]).strip()
-                        registered_email = st.session_state["checked_email"]
-
-                        portal_data.register_member_email(sun_sheet_id, registered_email, baghdad_tz)
+                        reg_result = portal_data.register_member_email(
+                            sun_sheet_id, registered_email, baghdad_tz
+                        )
 
                         st.session_state["sun_eligibility_passed"] = False
                         st.session_state["checked_email"] = ""
-                        st.session_state["reg_popup_data"] = {
-                            "meetingTitle": portal_config.MEETING_SCHEDULES["الأحد"]["title"],
-                            "dayName": "الأحد",
-                            "nextDate": sun_open_dt.strftime("%Y-%m-%d"),
-                            "email": registered_email,
-                            "refTimeText": portal_config.build_ref_time_text("الأحد"),
-                        }
-                        st.rerun()
+
+                        if isinstance(reg_result, dict) and reg_result.get("already_exists"):
+                            st.session_state["sun_flash_success"] = (
+                                "✅ أنت مسجل مسبقاً في اجتماع الأحد! "
+                                "يمكنك الدخول مباشرة وقت الاجتماع من تبويب «دخول الاجتماع»."
+                            )
+                            st.rerun()
+                        else:
+                            st.session_state["reg_popup_data"] = {
+                                "meetingTitle": portal_config.MEETING_SCHEDULES["الأحد"]["title"],
+                                "dayName": "الأحد",
+                                "nextDate": sun_open_dt.strftime("%Y-%m-%d"),
+                                "email": registered_email,
+                                "refTimeText": portal_config.build_ref_time_text("الأحد"),
+                            }
+                            st.rerun()
                     except Exception as exc:
                         st.error(f"خطأ أثناء إضافة البيانات: {exc}")
