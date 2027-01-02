@@ -66,6 +66,11 @@ _SUN_DEFAULT_READINGS = {
     "CANCELLED": "الاجتماع ملغى لهذا الأسبوع مع إعفاء تام من الغياب",
 }
 
+_SUN_DEFAULT_DURATIONS = {
+    "CRUCIBLE": "ساعتان (120 دقيقة)",
+    "CANCELLED": "0 دقيقة",
+}
+
 
 # ==========================================
 # 🌙 PURE-PYTHON HIJRI CONVERTER (UMM AL-QURA)
@@ -253,7 +258,6 @@ def _get_hijri_holiday_note(hm, hd):
 def _normalize_arabic(text):
     """Normalize Arabic letters and whitespace for reliable keyword matching."""
     cleaned = str(text or "").strip()
-    # Remove Arabic diacritics (tashkeel) and tatweel
     cleaned = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", cleaned)
     cleaned = cleaned.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
     cleaned = cleaned.replace("ة", "ه").replace("ى", "ي")
@@ -318,6 +322,9 @@ def _row_matches_iso_date(raw_date_val, target_date_str):
 
 def _build_cancellation_notice_email(meeting_name, day_name, date_str, sched_entry):
     """Build a clean RTL HTML cancellation notice draft for eligible Sunday members."""
+    if hasattr(templates, "build_cancellation_notice_email"):
+        return templates.build_cancellation_notice_email(meeting_name, day_name, date_str, sched_entry)
+
     display_title = str(sched_entry.get("display_title", "")).strip() or "اجتماع ملغى"
     reading_details = str(sched_entry.get("reading_details", "")).strip()
     holiday_note = str(sched_entry.get("holiday_note", "")).strip()
@@ -367,6 +374,32 @@ def _build_cancellation_notice_email(meeting_name, day_name, date_str, sched_ent
     return subject, body_html
 
 
+def _render_sunday_invite_email(today_name, today_str, display_date, meeting_topic, dyn_time_html, sched_entry):
+    """Call templates.build_sunday_invite with rich Schedule metadata when supported, else 5-arg fallback."""
+    try:
+        return templates.build_sunday_invite(
+            today_name,
+            today_str,
+            display_date,
+            meeting_topic,
+            dyn_time_html,
+            session_type=sched_entry.get("session_type", "REGULAR"),
+            display_title=sched_entry.get("display_title", ""),
+            reading_details=sched_entry.get("reading_details", ""),
+            holiday_note=sched_entry.get("holiday_note", ""),
+            hijri_date=sched_entry.get("hijri_date", ""),
+            duration=sched_entry.get("duration", ""),
+        )
+    except TypeError:
+        return templates.build_sunday_invite(
+            today_name,
+            today_str,
+            display_date,
+            meeting_topic,
+            dyn_time_html,
+        )
+
+
 def _lookup_sunday_schedule_entry(target_db, target_date_str, policy, allow_legacy_fallback=True):
     """
     Single-source-of-truth lookup for a Sunday date:
@@ -405,6 +438,7 @@ def _lookup_sunday_schedule_entry(target_db, target_date_str, policy, allow_lega
                     reading_details = _cell(row_vals, "Reading_Details")
                     holiday_note = _cell(row_vals, "Holiday_Note")
                     hijri_date = _cell(row_vals, "Hijri_Date")
+                    duration = _cell(row_vals, "Duration")
 
                     if display_title and reading_details and reading_details not in display_title:
                         combined_topic = f"{display_title} — {reading_details}"
@@ -430,6 +464,7 @@ def _lookup_sunday_schedule_entry(target_db, target_date_str, policy, allow_lega
                         "reading_details": reading_details,
                         "holiday_note": holiday_note,
                         "hijri_date": hijri_date,
+                        "duration": duration,
                         "display_date": _format_display_date(target_date_str, target_date_str),
                     }
 
@@ -444,10 +479,10 @@ def _lookup_sunday_schedule_entry(target_db, target_date_str, policy, allow_lega
             "reading_details": "",
             "holiday_note": "",
             "hijri_date": "",
+            "duration": "",
             "display_date": _format_display_date(target_date_str, target_date_str),
         }
 
-    # Do not fall back to F9/D9 on Monday follow-up (F9 rolls over to next week on Monday)
     if not allow_legacy_fallback:
         return {
             "found": False,
@@ -460,10 +495,10 @@ def _lookup_sunday_schedule_entry(target_db, target_date_str, policy, allow_lega
             "reading_details": "",
             "holiday_note": "",
             "hijri_date": "",
+            "duration": "",
             "display_date": _format_display_date(target_date_str, target_date_str),
         }
 
-    # Fallback: legacy 'اجتماع اليوم' tab (only when 'Schedule' tab is absent)
     topic_tab_name = policy.get("topic_tab", "اجتماع اليوم")
     topic_cell_ref = policy.get("topic_cell", "F9")
     date_cell_ref = policy.get("date_cell", "D9")
@@ -485,6 +520,7 @@ def _lookup_sunday_schedule_entry(target_db, target_date_str, policy, allow_lega
             "reading_details": "",
             "holiday_note": "",
             "hijri_date": "",
+            "duration": "",
             "display_date": _format_display_date(target_date_str, target_date_str),
         }
 
@@ -505,6 +541,7 @@ def _lookup_sunday_schedule_entry(target_db, target_date_str, policy, allow_lega
             "reading_details": "",
             "holiday_note": "",
             "hijri_date": "",
+            "duration": "",
             "display_date": _format_display_date(target_date_str, target_date_str),
         }
 
@@ -528,6 +565,7 @@ def _lookup_sunday_schedule_entry(target_db, target_date_str, policy, allow_lega
         "reading_details": "",
         "holiday_note": "",
         "hijri_date": "",
+        "duration": "",
         "display_date": display_date,
     }
 
@@ -549,7 +587,7 @@ def _auto_top_up_sunday_schedule(target_db, meeting_name, baghdad_ctx):
             label="Sunday auto-top-up read Schedule",
         )
     except gspread.exceptions.WorksheetNotFound:
-        return  # Only auto-top-up once the flat Schedule tab is active
+        return
 
     if not values or len(values) < 2:
         return
@@ -602,7 +640,7 @@ def _auto_top_up_sunday_schedule(target_db, meeting_name, baghdad_ctx):
             title = _SUN_DEFAULT_TITLES[stype]
 
         reading = _SUN_DEFAULT_READINGS[stype]
-        duration = "ساعتان (120 دقيقة)" if stype == "CRUCIBLE" else "المدة الاعتيادية"
+        duration = _SUN_DEFAULT_DURATIONS.get(stype, "المدة الاعتيادية")
         quarter = f"Q{((i % 52) // 13) + 1}"
 
         new_rows.append([iso_d, hijri_str, holiday_note, stype, title, reading, duration, quarter])
@@ -631,13 +669,7 @@ def _auto_top_up_sunday_schedule(target_db, meeting_name, baghdad_ctx):
 
 
 def _read_table_header_safe(ws, label, preserve_row_positions=False):
-    """
-    Read a worksheet using get_all_values() into a DataFrame while tracking each column's
-    true 1-based sheet index (immune to blank or duplicate extra columns).
-    When preserve_row_positions=True, keeps exact 1:1 alignment with sheet rows 2..N so
-    row-index updates and deletions can never shift even if an empty row exists in the middle.
-    Returns (df, col_1based_map).
-    """
+    """Read a worksheet via get_all_values() with exact 1-based column indices."""
     values = utils.safe_execute(lambda: ws.get_all_values(), label=label)
     if not values or len(values) < 2:
         return pd.DataFrame(), {}
@@ -691,7 +723,6 @@ def run_maintenance(client, meeting_info, baghdad_ctx):
     try:
         target_db = utils.open_spreadsheet_safe(client, target_id)
 
-        # Strict Registration check (silent skip during maintenance; daily ops send Fail-Fast alerts)
         try:
             reg_tab = utils.safe_execute(
                 lambda: target_db.worksheet(config.REGISTRATION_TAB_NAME),
@@ -700,13 +731,11 @@ def run_maintenance(client, meeting_info, baghdad_ctx):
         except gspread.exceptions.WorksheetNotFound:
             return
 
-        # Auto-extend Sunday Schedule when <8 upcoming weeks remain (independent of 90d cleanup)
         _auto_top_up_sunday_schedule(target_db, meeting_name, baghdad_ctx)
 
-        # Clean >120-day attendance logs and obtain Baghdad-aware last_seen map
         last_seen = utils.cleanup_old_attendance_logs(target_db, now_baghdad)
         if last_seen is None:
-            return  # Attendance tab missing; silent skip to protect member data
+            return
 
         if not policy.get("enable_90d_maintenance", True):
             return
@@ -779,7 +808,6 @@ def run_invites(client, master_spreadsheet, meeting_info, baghdad_ctx):
     invite_method = str(meeting_info.get("Invite Method", "BCC")).strip()
     utc_time_str = str(meeting_info.get("Meeting Time UTC", policy["default_utc_time"])).strip() or policy["default_utc_time"]
 
-    # Idempotency guard: prevent duplicate Sunday drafts on retry
     if utils.has_completed_run(master_spreadsheet, today_str, meeting_day, "INVITE"):
         print(f"⏭️ Skipping Sunday invites for {meeting_name} ({today_str}): already completed in Run Log.")
         return
@@ -810,7 +838,6 @@ def run_invites(client, master_spreadsheet, meeting_info, baghdad_ctx):
         )
         return
 
-    # Read today's schedule entry (Schedule first, legacy 'اجتماع اليوم' fallback)
     sched_entry = _lookup_sunday_schedule_entry(
         target_db, today_str, policy, allow_legacy_fallback=True
     )
@@ -870,7 +897,6 @@ def run_invites(client, master_spreadsheet, meeting_info, baghdad_ctx):
                 if absences > 0:
                     warned_emails.append(email_addr)
 
-    # Automatic Cancellation Flow: draft cancellation notice to eligible members & notify admins
     if session_type == "CANCELLED":
         reason_line = sched_entry["reading_details"] or sched_entry["display_title"] or "اجتماع ملغى"
         holiday_line = f"\nالمناسبة: {sched_entry['holiday_note']}" if sched_entry["holiday_note"] else ""
@@ -944,12 +970,13 @@ def run_invites(client, master_spreadsheet, meeting_info, baghdad_ctx):
 
     print(f"🏷️ Sunday session [{session_type}] from '{sched_entry['source']}': {meeting_topic}")
     dyn_time_html = utils.get_dynamic_time_html(utc_time_str, today_str)
-    subject, body_html = templates.build_sunday_invite(
+    subject, body_html = _render_sunday_invite_email(
         today_name,
         today_str,
         display_date,
         meeting_topic,
         dyn_time_html,
+        sched_entry,
     )
 
     draft_result = utils.create_drafts_in_batches(
@@ -1033,7 +1060,6 @@ def run_followup(client, master_spreadsheet, meeting_info, baghdad_ctx):
     policy = config.get_meeting_policy(meeting_day)
     max_abs = int(meeting_info.get("Max Absences", policy["default_max_absences"]))
 
-    # Idempotency guard: prevent double absence penalties on retry
     if utils.has_completed_run(master_spreadsheet, yesterday_date_str, meeting_day, "FOLLOWUP"):
         print(f"⏭️ Skipping Sunday follow-up for {meeting_name} ({yesterday_date_str}): already completed in Run Log.")
         return
@@ -1059,7 +1085,6 @@ def run_followup(client, master_spreadsheet, meeting_info, baghdad_ctx):
         )
         return
 
-    # Check yesterday's Schedule entry (never fall back to Monday's rolled-over F9) + Run Log backup
     sched_entry = _lookup_sunday_schedule_entry(
         target_db, yesterday_date_str, policy, allow_legacy_fallback=False
     )
@@ -1069,7 +1094,6 @@ def run_followup(client, master_spreadsheet, meeting_info, baghdad_ctx):
         else (logged_session_type or "REGULAR")
     )
 
-    # Exemption 1: CANCELLED Sunday -> zero absence increments, zero suspensions, zero emails to members
     if resolved_session_type == "CANCELLED" or logged_session_type == "CANCELLED":
         reason_line = sched_entry["reading_details"] or sched_entry["display_title"] or "اجتماع ملغى"
         admin_subject = f"✅ إعفاء تلقائي من غيابات {meeting_name} ({yesterday_date_str}) — اجتماع ملغى"
@@ -1092,7 +1116,6 @@ def run_followup(client, master_spreadsheet, meeting_info, baghdad_ctx):
         print(f"⏸️ Sunday follow-up exempted ({yesterday_date_str}): session was CANCELLED.")
         return
 
-    # Exemption 2: CRUCIBLE Sunday -> full absence exemption; still send thank-you to parallel-room attendees
     if resolved_session_type == "CRUCIBLE" or logged_session_type == "CRUCIBLE":
         yesterday_attendees, _, _ = _extract_yesterday_attendees(target_db, yesterday_date_str)
         valid_attendees = sorted([e for e in yesterday_attendees if e and e != "nan" and "@" in e])
@@ -1199,7 +1222,6 @@ def run_followup(client, master_spreadsheet, meeting_info, baghdad_ctx):
 
             if email_addr not in yesterday_attendees:
                 new_absences = current_absences + 1
-                # Smart filter: only send "we miss you" if they attended at least once before
                 if new_absences < max_abs and email_addr in all_historical_attendees:
                     absent_yesterday.append(email_addr)
             elif current_absences > 0:
@@ -1219,25 +1241,21 @@ def run_followup(client, master_spreadsheet, meeting_info, baghdad_ctx):
 
     failure_entries = []
 
-    # 1) Thank-you & 7th Tradition contribution email to all attendees
     if valid_attendees:
         contrib_subject, contrib_body = templates.build_contribution_email(yesterday_name)
         res = utils.send_bcc_in_batches(contrib_subject, contrib_body, valid_attendees, is_html=True)
         failure_entries.extend([f"[إيميل المساهمة] {e}" for e in res["errors"]])
 
-    # 2) One-time suspension notice for members who hit max absences today
     if newly_suspended_emails:
         susp_subject, susp_body = templates.build_sunday_suspension_email(yesterday_name)
         res = utils.send_bcc_in_batches(susp_subject, susp_body, newly_suspended_emails, is_html=False)
         failure_entries.extend([f"[إشعار إيقاف الدعوات] {e}" for e in res["errors"]])
 
-    # 3) "We miss you" notice for active historical members who were absent
     if absent_yesterday:
         miss_subject, miss_body = templates.build_we_miss_you_email(yesterday_name)
         res = utils.send_bcc_in_batches(miss_subject, miss_body, absent_yesterday, is_html=False)
         failure_entries.extend([f"[رسالة نفتقدك] {e}" for e in res["errors"]])
 
-    # 4) Admin follow-up report
     admin_subject, admin_body = templates.build_admin_followup_report(
         meeting_name,
         yesterday_name,
