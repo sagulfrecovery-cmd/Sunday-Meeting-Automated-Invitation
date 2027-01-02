@@ -1,5 +1,6 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dt_time, timedelta
 import math
+import re
 import threading
 import time
 
@@ -408,6 +409,20 @@ def get_hijri_holiday_note(hm, hd):
     return ""
 
 
+def format_hijri_date_from_iso(iso_date_str, include_suffix=True):
+    """Return (hijri_text, holiday_note) computed via pure-Python Umm al-Qura for an ISO date."""
+    norm = normalize_iso_date(iso_date_str)
+    if not norm:
+        return "", ""
+    try:
+        d_obj = datetime.strptime(norm, "%Y-%m-%d").date()
+        hy, hm, hd, hname = greg_to_hijri_makkah(d_obj)
+        suffix = " هـ" if include_suffix else ""
+        return f"{hd} {hname} {hy}{suffix}", get_hijri_holiday_note(hm, hd)
+    except Exception:
+        return "", ""
+
+
 # ==========================================
 # 🔐 CACHED GOOGLE CLIENT & MASTER SHEET
 # ==========================================
@@ -448,6 +463,14 @@ def get_sunday_sheet_id(meetings_data):
     if sun_info is None:
         return ""
     return str(sun_info.get("Target Sheet ID", "")).strip()
+
+
+def get_wednesday_sheet_id(meetings_data):
+    """Return the Target Sheet ID configured for Wednesday ('الأربعاء'), or ''."""
+    wed_info = get_meeting_info(meetings_data, "الأربعاء")
+    if wed_info is None:
+        return ""
+    return str(wed_info.get("Target Sheet ID", "")).strip()
 
 
 # ==========================================
@@ -555,10 +578,10 @@ def get_sunday_member_status(target_sheet_id, email_to_check, max_absences=4):
 
 
 # ==========================================
-# 📅 SCHEDULE, CRUCIBLE CONFIG & BOOKINGS READS
+# 📅 SCHEDULE (SUNDAY + WEDNESDAY), CRUCIBLE CONFIG & BOOKINGS READS
 # ==========================================
 def _parse_schedule_values(values):
-    """Parse raw Schedule worksheet values into normalized dicts with 1-indexed row_num."""
+    """Parse raw Sunday Schedule worksheet values into normalized dicts with 1-indexed row_num."""
     if not values or len(values) < 2:
         return []
 
@@ -594,7 +617,7 @@ def _parse_schedule_values(values):
 @st.cache_data(ttl=portal_config.TTL_SCHEDULE)
 def get_sunday_schedule_records(target_sheet_id):
     """
-    Load the flat Schedule tab with 1-indexed row_num.
+    Load the flat Sunday Schedule tab with 1-indexed row_num.
     Returns [] ONLY if the tab does not exist yet; transient API errors propagate so they are never cached.
     """
     client = get_google_client()
@@ -608,12 +631,357 @@ def get_sunday_schedule_records(target_sheet_id):
 
 
 def get_schedule_entry(target_sheet_id, target_date_str):
-    """Return the Schedule row dict for target_date_str (YYYY-MM-DD), or None."""
+    """Return the Sunday Schedule row dict for target_date_str (YYYY-MM-DD), or None."""
     norm_target = normalize_iso_date(target_date_str)
     for row in get_sunday_schedule_records(target_sheet_id):
         if row["Date"] == norm_target:
             return row
     return None
+
+
+def _infer_wednesday_session_type(raw_type, display_title=""):
+    """Normalize a Wednesday session type string into a canonical label."""
+    combined = f"{raw_type} {display_title}".strip()
+    upper = str(raw_type or "").strip().upper()
+    if upper in ("CANCELLED", "CANCELED") or "ملغى" in combined or "ملغي" in combined:
+        return portal_config.WEDNESDAY_TYPE_CANCELLED
+    if upper in ("STEP_WORKSHOP", "WORKSHOP") or "ورشة الخطوات" in combined or "الخطوات" in str(raw_type):
+        return portal_config.WEDNESDAY_TYPE_WORKSHOP
+    if upper == "WHITE_BOOK" or "الكتاب الأبيض" in combined:
+        return portal_config.WEDNESDAY_TYPE_WHITE_BOOK
+    if upper == "BIG_BOOK" or "الكتاب الكبير" in combined:
+        return portal_config.WEDNESDAY_TYPE_BIG_BOOK
+    if upper == "SPECIAL" or "جلسة خاصة" in combined or "خاصة" in str(raw_type):
+        return portal_config.WEDNESDAY_TYPE_SPECIAL
+    cleaned = str(raw_type or "").strip()
+    return cleaned if cleaned else portal_config.WEDNESDAY_TYPE_SPECIAL
+
+
+def _parse_wednesday_schedule_values(values):
+    """Parse raw Wednesday Schedule worksheet values into normalized dicts with 1-indexed row_num."""
+    if not values or len(values) < 2:
+        return []
+
+    headers = [str(h).strip() for h in values[0]]
+    idx_map = {h: i for i, h in enumerate(headers)}
+
+    def _cell(row_vals, col_name):
+        i = idx_map.get(col_name)
+        return str(row_vals[i]).strip() if i is not None and i < len(row_vals) else ""
+
+    rows = []
+    for r_idx, row_vals in enumerate(values[1:], start=2):
+        iso_d = normalize_iso_date(_cell(row_vals, "Date"))
+        if not iso_d:
+            continue
+        raw_type = _cell(row_vals, "Session_Type")
+        display_title = _cell(row_vals, "Display_Title")
+        session_type = _infer_wednesday_session_type(raw_type, display_title)
+        if not display_title:
+            display_title = portal_config.WEDNESDAY_DEFAULT_TITLES.get(session_type, session_type)
+        duration = _cell(row_vals, "Duration") or portal_config.WEDNESDAY_DEFAULT_DURATIONS.get(
+            session_type, portal_config.WEDNESDAY_REGULAR_DURATION
+        )
+        rows.append(
+            {
+                "row_num": r_idx,
+                "Date": iso_d,
+                "Hijri_Date": _cell(row_vals, "Hijri_Date"),
+                "Holiday_Note": _cell(row_vals, "Holiday_Note"),
+                "Session_Type": session_type,
+                "Display_Title": display_title,
+                "Reading_Details": _cell(row_vals, "Reading_Details"),
+                "Duration": duration,
+                "Reading_Counter": _parse_int(_cell(row_vals, "Reading_Counter"), 0),
+            }
+        )
+    rows.sort(key=lambda x: x["Date"])
+    return rows
+
+
+def _parse_wednesday_legacy_meetings_values(values):
+    """Fallback parser for legacy Wednesday 'Meetings' tab if 'Schedule' tab has not been created yet."""
+    if not values or len(values) < 2:
+        return []
+
+    rows = []
+    for r_idx, row_vals in enumerate(values[1:], start=2):
+        if not row_vals:
+            continue
+        iso_d = normalize_iso_date(row_vals[0] if len(row_vals) > 0 else "")
+        if not iso_d:
+            continue
+        combined_topic = str(row_vals[1]).strip() if len(row_vals) > 1 else ""
+        counter_val = _parse_int(row_vals[2] if len(row_vals) > 2 else "", 0)
+        duration_val = str(row_vals[3]).strip() if len(row_vals) > 3 else ""
+
+        title_part = combined_topic
+        details_part = ""
+        for sep in (" — ", ":-", " - "):
+            if sep in combined_topic:
+                parts = combined_topic.split(sep, 1)
+                title_part = parts[0].strip()
+                details_part = parts[1].strip()
+                break
+
+        session_type = _infer_wednesday_session_type(title_part, combined_topic)
+        if not title_part:
+            title_part = portal_config.WEDNESDAY_DEFAULT_TITLES.get(session_type, "اجتماع الأربعاء")
+        if not duration_val:
+            duration_val = portal_config.WEDNESDAY_DEFAULT_DURATIONS.get(
+                session_type, portal_config.WEDNESDAY_REGULAR_DURATION
+            )
+
+        hijri_str, holiday_note = format_hijri_date_from_iso(iso_d, include_suffix=True)
+        rows.append(
+            {
+                "row_num": r_idx,
+                "Date": iso_d,
+                "Hijri_Date": hijri_str,
+                "Holiday_Note": holiday_note,
+                "Session_Type": session_type,
+                "Display_Title": title_part,
+                "Reading_Details": details_part,
+                "Duration": duration_val,
+                "Reading_Counter": counter_val,
+            }
+        )
+    rows.sort(key=lambda x: x["Date"])
+    return rows
+
+
+@st.cache_data(ttl=portal_config.TTL_SCHEDULE)
+def get_wednesday_schedule_records(target_sheet_id):
+    """
+    Load Wednesday's flat Schedule tab with 1-indexed row_num (header-safe).
+    Falls back to legacy 'Meetings' ONLY on WorksheetNotFound; transient API errors
+    propagate uncaught so they are never cached.
+    """
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    try:
+        ws = safe_execute(lambda: target_db.worksheet(portal_config.WEDNESDAY_SCHEDULE_TAB_NAME))
+        values = safe_execute(lambda: ws.get_all_values())
+        return _parse_wednesday_schedule_values(values)
+    except gspread.exceptions.WorksheetNotFound:
+        try:
+            legacy_ws = safe_execute(
+                lambda: target_db.worksheet(portal_config.WEDNESDAY_LEGACY_MEETINGS_TAB_NAME)
+            )
+            legacy_values = safe_execute(lambda: legacy_ws.get_all_values())
+            return _parse_wednesday_legacy_meetings_values(legacy_values)
+        except gspread.exceptions.WorksheetNotFound:
+            return []
+
+
+def get_wednesday_schedule_entry(target_sheet_id, target_date_str):
+    """Return the Wednesday Schedule row dict for target_date_str (YYYY-MM-DD), or None."""
+    norm_target = normalize_iso_date(target_date_str)
+    for row in get_wednesday_schedule_records(target_sheet_id):
+        if row["Date"] == norm_target:
+            return row
+    return None
+
+
+def _is_special_session(meeting_day, session_type):
+    """Return True if a session warrants a special highlight badge in the UI."""
+    st_clean = str(session_type or "").strip()
+    st_upper = st_clean.upper()
+    if meeting_day == "الأحد":
+        return st_upper in ("CRUCIBLE", "BUSINESS", "GULF_DAY", "CANCELLED")
+    return st_clean in (
+        portal_config.WEDNESDAY_TYPE_WORKSHOP,
+        portal_config.WEDNESDAY_TYPE_SPECIAL,
+        portal_config.WEDNESDAY_TYPE_CANCELLED,
+    ) or st_upper in ("STEP_WORKSHOP", "SPECIAL", "CANCELLED")
+
+
+def _is_cancelled_session(session_type):
+    st_clean = str(session_type or "").strip()
+    return st_clean.upper() == "CANCELLED" or st_clean == portal_config.WEDNESDAY_TYPE_CANCELLED
+
+
+def _resolve_session_badge(meeting_day, session_type):
+    st_clean = str(session_type or "").strip()
+    if meeting_day == "الأحد":
+        return portal_config.SUNDAY_SESSION_LABELS.get(st_clean.upper(), st_clean or "اجتماع الأحد")
+    return portal_config.WEDNESDAY_SESSION_LABELS.get(
+        st_clean,
+        portal_config.WEDNESDAY_SESSION_LABELS.get(st_clean.upper(), st_clean or "اجتماع الأربعاء"),
+    )
+
+
+def get_upcoming_meeting_details(meetings_data, time_state):
+    """
+    Unified, fail-safe resolver for the next upcoming meeting (Wednesday OR Sunday).
+    Uses time_state['next_meeting_day_name'] and time_state['next_meeting_open_dt'].
+    Always returns a valid display dict and NEVER raises an exception onto the Front Door.
+    """
+    day_name = str(time_state.get("next_meeting_day_name", "الأربعاء")).strip()
+    if day_name not in portal_config.MEETING_SCHEDULES:
+        day_name = "الأربعاء"
+
+    sched_meta = portal_config.MEETING_SCHEDULES[day_name]
+    baghdad_tz = portal_config.get_baghdad_tz()
+
+    open_dt = time_state.get("next_meeting_open_dt")
+    if open_dt is None:
+        open_dt, close_dt, end_dt = portal_config.get_meeting_window_by_day(
+            time_state.get("now", datetime.now(baghdad_tz)), day_name
+        )
+    else:
+        if day_name == "الأحد":
+            close_dt = time_state.get("sun_close_dt")
+            end_dt = time_state.get("sun_end_dt")
+        else:
+            close_dt = time_state.get("wed_close_dt")
+            end_dt = time_state.get("wed_end_dt")
+
+    meeting_date = open_dt.date()
+    date_iso = meeting_date.strftime("%Y-%m-%d")
+    start_dt = baghdad_tz.localize(datetime.combine(meeting_date, dt_time(*sched_meta["start"])))
+    if close_dt is None:
+        close_dt = baghdad_tz.localize(datetime.combine(meeting_date, dt_time(*sched_meta["close"])))
+    if end_dt is None:
+        end_dt = baghdad_tz.localize(datetime.combine(meeting_date, dt_time(*sched_meta["end"])))
+
+    fallback_hijri, fallback_holiday = format_hijri_date_from_iso(date_iso, include_suffix=True)
+
+    result = {
+        "day_name": day_name,
+        "meeting_title": sched_meta["title"],
+        "date_iso": date_iso,
+        "open_dt": open_dt,
+        "start_dt": start_dt,
+        "close_dt": close_dt,
+        "end_dt": end_dt,
+        "hijri_date": fallback_hijri,
+        "holiday_note": fallback_holiday,
+        "session_type": "REGULAR",
+        "session_badge": sched_meta["title"],
+        "display_title": sched_meta["title"],
+        "reading_details": "",
+        "duration": portal_config.WEDNESDAY_REGULAR_DURATION if day_name == "الأربعاء" else "90 دقيقة",
+        "is_special": False,
+        "is_cancelled": False,
+        "is_fallback": True,
+        "error": "",
+    }
+
+    try:
+        sheet_id = (
+            get_sunday_sheet_id(meetings_data)
+            if day_name == "الأحد"
+            else get_wednesday_sheet_id(meetings_data)
+        )
+        if not sheet_id:
+            return result
+
+        entry = (
+            get_schedule_entry(sheet_id, date_iso)
+            if day_name == "الأحد"
+            else get_wednesday_schedule_entry(sheet_id, date_iso)
+        )
+        if not entry:
+            return result
+
+        s_type = entry.get("Session_Type") or "REGULAR"
+        hijri_val = str(entry.get("Hijri_Date", "")).strip() or fallback_hijri
+        if hijri_val and "هـ" not in hijri_val:
+            hijri_val = f"{hijri_val} هـ"
+
+        result.update(
+            {
+                "hijri_date": hijri_val,
+                "holiday_note": str(entry.get("Holiday_Note", "")).strip() or fallback_holiday,
+                "session_type": s_type,
+                "session_badge": _resolve_session_badge(day_name, s_type),
+                "display_title": str(entry.get("Display_Title", "")).strip() or sched_meta["title"],
+                "reading_details": str(entry.get("Reading_Details", "")).strip(),
+                "duration": str(entry.get("Duration", "")).strip() or result["duration"],
+                "is_special": _is_special_session(day_name, s_type),
+                "is_cancelled": _is_cancelled_session(s_type),
+                "is_fallback": False,
+            }
+        )
+    except Exception as exc:
+        result["error"] = str(exc)
+
+    return result
+
+
+def get_combined_schedule_records(meetings_data, year=None):
+    """
+    Merge Sunday and Wednesday schedules into a unified chronological list for the member
+    Schedule viewer. Gracefully isolates errors per sheet so one unavailable sheet never
+    hides the other. Returns {"records": list[dict], "warnings": list[str]}.
+    """
+    combined = []
+    warnings = []
+    year_prefix = f"{int(year)}-" if year else ""
+
+    sources = [
+        ("الأربعاء", get_wednesday_sheet_id(meetings_data), get_wednesday_schedule_records),
+        ("الأحد", get_sunday_sheet_id(meetings_data), get_sunday_schedule_records),
+    ]
+
+    for day_name, sheet_id, loader_fn in sources:
+        if not sheet_id:
+            warnings.append(f"تعذر العثور على معرف شيت {day_name} في الملف الرئيسي.")
+            continue
+        sched_meta = portal_config.MEETING_SCHEDULES[day_name]
+        open_str = portal_config.format_arabic_12h(*sched_meta["open"])
+        start_str = portal_config.format_arabic_12h(*sched_meta["start"])
+        close_str = portal_config.format_arabic_12h(*sched_meta["close"])
+
+        try:
+            rows = loader_fn(sheet_id)
+        except Exception as exc:
+            warnings.append(f"تعذر تحميل جدول {day_name} حالياً: {exc}")
+            continue
+
+        for r in rows:
+            iso_d = r.get("Date", "")
+            if not iso_d:
+                continue
+            if year_prefix and not iso_d.startswith(year_prefix):
+                continue
+
+            s_type = r.get("Session_Type") or "REGULAR"
+            hijri_val = str(r.get("Hijri_Date", "")).strip()
+            holiday_val = str(r.get("Holiday_Note", "")).strip()
+            if not hijri_val:
+                fb_hijri, fb_holiday = format_hijri_date_from_iso(iso_d, include_suffix=True)
+                hijri_val = fb_hijri
+                if not holiday_val:
+                    holiday_val = fb_holiday
+            elif "هـ" not in hijri_val:
+                hijri_val = f"{hijri_val} هـ"
+
+            combined.append(
+                {
+                    "Date": iso_d,
+                    "Hijri_Date": hijri_val,
+                    "Holiday_Note": holiday_val,
+                    "Meeting_Day": day_name,
+                    "Meeting_Title": sched_meta["title"],
+                    "Session_Type": s_type,
+                    "Session_Badge": _resolve_session_badge(day_name, s_type),
+                    "Display_Title": str(r.get("Display_Title", "")).strip() or sched_meta["title"],
+                    "Reading_Details": str(r.get("Reading_Details", "")).strip(),
+                    "Duration": str(r.get("Duration", "")).strip() or "90 دقيقة",
+                    "Open_Time_Baghdad": open_str,
+                    "Start_Time_Baghdad": start_str,
+                    "Close_Time_Baghdad": close_str,
+                    "Is_Special": _is_special_session(day_name, s_type),
+                    "Is_Cancelled": _is_cancelled_session(s_type),
+                    "Service_Quarter": str(r.get("Service_Quarter", "")).strip(),
+                    "Reading_Counter": r.get("Reading_Counter", 0),
+                }
+            )
+
+    combined.sort(key=lambda item: (item["Date"], 0 if item["Meeting_Day"] == "الأربعاء" else 1))
+    return {"records": combined, "warnings": warnings}
 
 
 def get_upcoming_and_previous_crucible(schedule_records, today_date_str):
@@ -1080,7 +1448,7 @@ def cancel_crucible_booking(target_sheet_id, crucible_date, email, role=None):
 
 
 # ==========================================
-# 🛠️ ADMIN SCHEDULE & CRUCIBLE WRITERS
+# 🛠️ ADMIN SUNDAY SCHEDULE & CRUCIBLE WRITERS
 # ==========================================
 def _ensure_schedule_tab(target_db):
     try:
@@ -1099,7 +1467,7 @@ def _ensure_schedule_tab(target_db):
 
 def update_schedule_row_by_date(target_sheet_id, target_date_str, session_type, display_title, reading_details, duration):
     """
-    Live-locate the Schedule row matching target_date_str and update Session_Type, Display_Title,
+    Live-locate the Sunday Schedule row matching target_date_str and update Session_Type, Display_Title,
     Reading_Details, and Duration by header name (immune to shifted rows or reordered columns).
     """
     norm_date = normalize_iso_date(target_date_str)
@@ -1177,7 +1545,7 @@ def _migrate_crucible_bookings_dates(target_db, date_swap_map):
 
 def swap_schedule_weeks_by_dates(target_sheet_id, date_a_str, date_b_str):
     """
-    Live-locate two Schedule dates and atomically swap Session_Type, Display_Title,
+    Live-locate two Sunday Schedule dates and atomically swap Session_Type, Display_Title,
     Reading_Details, and Duration by header name (dates/Hijri/holiday notes stay anchored).
     Automatically migrates active Crucible bookings if either date is CRUCIBLE.
     Returns number of migrated booking rows.
@@ -1264,7 +1632,7 @@ _CYCLE_52_PATTERN = [
 
 
 def build_year_schedule_rows(start_sunday, weeks_count=52):
-    """Build pure list-of-lists Schedule rows starting on start_sunday with Umm al-Qura Hijri dates."""
+    """Build pure list-of-lists Sunday Schedule rows starting on start_sunday with Umm al-Qura Hijri dates."""
     if start_sunday.weekday() != 6:
         raise ValueError("تاريخ البداية يجب أن يكون يوم أحد.")
 
@@ -1304,7 +1672,7 @@ def build_year_schedule_rows(start_sunday, weeks_count=52):
 
 def generate_next_year_schedule(target_sheet_id, start_sunday_date=None, weeks_count=52):
     """
-    Append the next 52-week cycle to the Schedule tab without touching past archives.
+    Append the next 52-week cycle to the Sunday Schedule tab without touching past archives.
     Performs a live read first to guarantee no duplicate dates.
     Returns (rows_added: int, start_iso: str, end_iso: str).
     """
@@ -1334,6 +1702,311 @@ def generate_next_year_schedule(target_sheet_id, start_sunday_date=None, weeks_c
 
     safe_execute(lambda: ws.append_rows(new_rows, value_input_option="RAW"))
     get_sunday_schedule_records.clear()
+    return len(new_rows), new_rows[0][0], new_rows[-1][0]
+
+
+# ==========================================
+# 📖 ADMIN WEDNESDAY SCHEDULE WRITERS & 52-WEEK PATTERN GENERATOR
+# ==========================================
+def _ensure_wednesday_schedule_tab(target_db):
+    """Return Wednesday's flat Schedule worksheet, creating it with clean headers if missing."""
+    try:
+        return safe_execute(lambda: target_db.worksheet(portal_config.WEDNESDAY_SCHEDULE_TAB_NAME))
+    except gspread.exceptions.WorksheetNotFound:
+        ws = safe_execute(
+            lambda: target_db.add_worksheet(
+                title=portal_config.WEDNESDAY_SCHEDULE_TAB_NAME,
+                rows=500,
+                cols=len(portal_config.WEDNESDAY_SCHEDULE_HEADERS),
+            )
+        )
+        _update_range_compat(ws, "A1:H1", [portal_config.WEDNESDAY_SCHEDULE_HEADERS], value_input_option="RAW")
+        return ws
+
+
+def update_wednesday_schedule_row_by_date(
+    target_sheet_id,
+    target_date_str,
+    session_type,
+    display_title,
+    reading_details,
+    duration,
+    holiday_note=None,
+):
+    """
+    Live-locate the Wednesday Schedule row matching target_date_str and update Session_Type,
+    Display_Title, Reading_Details, Duration (and optional Holiday_Note) strictly by header name.
+    """
+    norm_date = normalize_iso_date(target_date_str)
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    ws = _ensure_wednesday_schedule_tab(target_db)
+    values = safe_execute(lambda: ws.get_all_values())
+    if not values or len(values) < 2:
+        raise ValueError("تبويب Schedule في شيت الأربعاء فارغ.")
+
+    headers = [str(h).strip() for h in values[0]]
+    required_cols = ["Date", "Session_Type", "Display_Title", "Reading_Details", "Duration"]
+    for col in required_cols:
+        if col not in headers:
+            raise ValueError(f"العمود الأساسي '{col}' غير موجود في تبويب Schedule للأربعاء.")
+
+    d_idx = headers.index("Date")
+    target_row_num = None
+    for r_num, row_vals in enumerate(values[1:], start=2):
+        if d_idx < len(row_vals) and normalize_iso_date(row_vals[d_idx]) == norm_date:
+            target_row_num = r_num
+            break
+
+    if target_row_num is None:
+        raise ValueError(f"لم يتم العثور على التاريخ {norm_date} في تبويب Schedule للأربعاء.")
+
+    updates = {
+        "Session_Type": str(session_type).strip(),
+        "Display_Title": str(display_title).strip(),
+        "Reading_Details": str(reading_details).strip(),
+        "Duration": str(duration).strip(),
+    }
+    if holiday_note is not None and "Holiday_Note" in headers:
+        updates["Holiday_Note"] = str(holiday_note).strip()
+
+    cells = [
+        gspread.Cell(row=target_row_num, col=headers.index(col_name) + 1, value=val)
+        for col_name, val in updates.items()
+    ]
+    safe_execute(lambda: ws.update_cells(cells, value_input_option="RAW"))
+    get_wednesday_schedule_records.clear()
+
+
+def swap_wednesday_schedule_weeks_by_dates(target_sheet_id, date_a_str, date_b_str):
+    """
+    Live-locate two Wednesday Schedule dates and atomically swap Session_Type, Display_Title,
+    Reading_Details, and Duration by header name (Gregorian Date, Hijri_Date, Holiday_Note,
+    and Reading_Counter stay anchored).
+    """
+    date_a = normalize_iso_date(date_a_str)
+    date_b = normalize_iso_date(date_b_str)
+    if not date_a or not date_b or date_a == date_b:
+        raise ValueError("يجب اختيار تاريخين مختلفين للتبديل.")
+
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    ws = _ensure_wednesday_schedule_tab(target_db)
+    values = safe_execute(lambda: ws.get_all_values())
+    if not values or len(values) < 2:
+        raise ValueError("تبويب Schedule في شيت الأربعاء فارغ.")
+
+    headers = [str(h).strip() for h in values[0]]
+    swap_cols = ["Session_Type", "Display_Title", "Reading_Details", "Duration"]
+    for col in ["Date"] + swap_cols:
+        if col not in headers:
+            raise ValueError(f"العمود الأساسي '{col}' غير موجود في تبويب Schedule للأربعاء.")
+
+    d_idx = headers.index("Date")
+    found = {}
+    for r_num, row_vals in enumerate(values[1:], start=2):
+        row_date = normalize_iso_date(row_vals[d_idx] if d_idx < len(row_vals) else "")
+        if row_date in (date_a, date_b):
+            found[row_date] = {
+                "row_num": r_num,
+                **{
+                    col: (row_vals[headers.index(col)].strip() if headers.index(col) < len(row_vals) else "")
+                    for col in swap_cols
+                },
+            }
+
+    if date_a not in found or date_b not in found:
+        raise ValueError("تعذر العثور على أحد التاريخين في تبويب Schedule للأربعاء.")
+
+    row_a = found[date_a]
+    row_b = found[date_b]
+
+    cells = []
+    for col in swap_cols:
+        c_idx = headers.index(col) + 1
+        cells.append(gspread.Cell(row=row_a["row_num"], col=c_idx, value=row_b[col]))
+        cells.append(gspread.Cell(row=row_b["row_num"], col=c_idx, value=row_a[col]))
+
+    safe_execute(lambda: ws.update_cells(cells, value_input_option="RAW"))
+    get_wednesday_schedule_records.clear()
+
+
+def _normalize_reading_key(text):
+    """Normalize whitespace and quotes when matching a chapter title against canonical book loops."""
+    cleaned = str(text or "").strip().replace('"', "").replace("“", "").replace("”", "")
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def infer_wednesday_continuation_state(existing_records):
+    """
+    Inspect existing Wednesday Schedule rows to determine seamless continuation cursors:
+      - last_counter: Reading_Counter of the latest row (so odd/even book alternation continues)
+      - next_wb_idx: next index in WEDNESDAY_WHITE_BOOK_CYCLE (0..12)
+      - next_bb_idx: next index in WEDNESDAY_BIG_BOOK_CYCLE (0..13)
+      - next_wednesday_date: datetime.date for the next Wednesday after the last row
+    """
+    wb_cycle = portal_config.WEDNESDAY_WHITE_BOOK_CYCLE
+    bb_cycle = portal_config.WEDNESDAY_BIG_BOOK_CYCLE
+    wb_lookup = {_normalize_reading_key(item): idx for idx, item in enumerate(wb_cycle)}
+    bb_lookup = {_normalize_reading_key(item): idx for idx, item in enumerate(bb_cycle)}
+
+    if not existing_records:
+        return {
+            "last_date": "",
+            "next_wednesday_date": date(2027, 1, 6),
+            "last_counter": 0,
+            "next_wb_idx": 0,
+            "next_bb_idx": 0,
+        }
+
+    ordered = sorted(existing_records, key=lambda x: x["Date"])
+    latest = ordered[-1]
+    latest_d = datetime.strptime(latest["Date"], "%Y-%m-%d").date()
+    next_wed = latest_d + timedelta(days=7)
+    if next_wed.weekday() != 2:
+        next_wed = next_wed + timedelta(days=(2 - next_wed.weekday()) % 7)
+
+    last_counter = _parse_int(latest.get("Reading_Counter", 0), 0)
+    if last_counter <= 0:
+        last_counter = sum(
+            1 for r in ordered
+            if r.get("Session_Type") in (
+                portal_config.WEDNESDAY_TYPE_WHITE_BOOK,
+                portal_config.WEDNESDAY_TYPE_BIG_BOOK,
+            )
+        )
+
+    next_wb_idx = 0
+    for r in reversed(ordered):
+        if r.get("Session_Type") == portal_config.WEDNESDAY_TYPE_WHITE_BOOK:
+            key = _normalize_reading_key(r.get("Reading_Details", ""))
+            if key in wb_lookup:
+                next_wb_idx = (wb_lookup[key] + 1) % len(wb_cycle)
+                break
+
+    next_bb_idx = 0
+    for r in reversed(ordered):
+        if r.get("Session_Type") == portal_config.WEDNESDAY_TYPE_BIG_BOOK:
+            key = _normalize_reading_key(r.get("Reading_Details", ""))
+            if key in bb_lookup:
+                next_bb_idx = (bb_lookup[key] + 1) % len(bb_cycle)
+                break
+
+    return {
+        "last_date": latest["Date"],
+        "next_wednesday_date": next_wed,
+        "last_counter": last_counter,
+        "next_wb_idx": next_wb_idx,
+        "next_bb_idx": next_bb_idx,
+    }
+
+
+def build_wednesday_schedule_rows(
+    start_wednesday,
+    weeks_count=52,
+    start_counter=0,
+    start_wb_idx=0,
+    start_bb_idx=0,
+):
+    """
+    Build pure list-of-lists Wednesday Schedule rows starting on start_wednesday:
+      - 1st Wednesday of each Gregorian month (day <= 7): Step Workshop (counter pauses)
+      - All other Wednesdays: Reading_Counter += 1; odd -> White Book (13-unit loop),
+        even -> Big Book (14-unit loop), with Umm al-Qura Hijri dates & holiday notes.
+    """
+    if start_wednesday.weekday() != 2:
+        raise ValueError("تاريخ البداية يجب أن يكون يوم أربعاء.")
+
+    wb_cycle = portal_config.WEDNESDAY_WHITE_BOOK_CYCLE
+    bb_cycle = portal_config.WEDNESDAY_BIG_BOOK_CYCLE
+    counter = int(start_counter)
+    wb_idx = int(start_wb_idx)
+    bb_idx = int(start_bb_idx)
+    rows = []
+
+    for i in range(int(weeks_count)):
+        d_obj = start_wednesday + timedelta(days=7 * i)
+        hy, hm, hd, hname = greg_to_hijri_makkah(d_obj)
+        hijri_str = f"{hd} {hname} {hy} هـ"
+        holiday_note = get_hijri_holiday_note(hm, hd)
+
+        if d_obj.day <= 7:
+            stype = portal_config.WEDNESDAY_TYPE_WORKSHOP
+            title = portal_config.WEDNESDAY_DEFAULT_TITLES[stype]
+            reading = portal_config.WEDNESDAY_WORKSHOP_DETAILS
+            duration = portal_config.WEDNESDAY_WORKSHOP_DURATION
+        else:
+            counter += 1
+            if counter % 2 == 1:
+                stype = portal_config.WEDNESDAY_TYPE_WHITE_BOOK
+                title = portal_config.WEDNESDAY_DEFAULT_TITLES[stype]
+                reading = wb_cycle[wb_idx % len(wb_cycle)]
+                wb_idx += 1
+            else:
+                stype = portal_config.WEDNESDAY_TYPE_BIG_BOOK
+                title = portal_config.WEDNESDAY_DEFAULT_TITLES[stype]
+                reading = bb_cycle[bb_idx % len(bb_cycle)]
+                bb_idx += 1
+            duration = portal_config.WEDNESDAY_REGULAR_DURATION
+
+        rows.append([
+            d_obj.strftime("%Y-%m-%d"),
+            hijri_str,
+            holiday_note,
+            stype,
+            title,
+            reading,
+            duration,
+            counter,
+        ])
+    return rows
+
+
+def generate_next_wednesday_year_schedule(
+    target_sheet_id,
+    start_wednesday_date=None,
+    weeks_count=52,
+    reset_cycles=False,
+):
+    """
+    Append the next 52 Wednesdays to Wednesday's Schedule tab without touching past archives.
+    Continues Reading_Counter, White Book (13-unit) cursor, and Big Book (14-unit) cursor
+    seamlessly unless reset_cycles=True. Performs a live read first to prevent duplicate dates.
+    Returns (rows_added: int, start_iso: str, end_iso: str).
+    """
+    client = get_google_client()
+    target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
+    ws = _ensure_wednesday_schedule_tab(target_db)
+    existing = _parse_wednesday_schedule_values(safe_execute(lambda: ws.get_all_values()))
+    existing_dates = {r["Date"] for r in existing}
+
+    cont = infer_wednesday_continuation_state(existing)
+    if start_wednesday_date is None:
+        start_wednesday_date = cont["next_wednesday_date"]
+
+    if start_wednesday_date.weekday() != 2:
+        days_to_wed = (2 - start_wednesday_date.weekday()) % 7
+        start_wednesday_date = start_wednesday_date + timedelta(days=days_to_wed)
+
+    start_counter = cont["last_counter"]
+    start_wb_idx = 0 if reset_cycles else cont["next_wb_idx"]
+    start_bb_idx = 0 if reset_cycles else cont["next_bb_idx"]
+
+    new_rows = [
+        r for r in build_wednesday_schedule_rows(
+            start_wednesday_date,
+            weeks_count=weeks_count,
+            start_counter=start_counter,
+            start_wb_idx=start_wb_idx,
+            start_bb_idx=start_bb_idx,
+        )
+        if r[0] not in existing_dates
+    ]
+    if not new_rows:
+        return 0, "", ""
+
+    safe_execute(lambda: ws.append_rows(new_rows, value_input_option="RAW"))
+    get_wednesday_schedule_records.clear()
     return len(new_rows), new_rows[0][0], new_rows[-1][0]
 
 
@@ -1398,6 +2071,7 @@ def clear_all_portal_caches():
     get_cached_registered_emails.clear()
     _fetch_todays_attendees_from_sheet.clear()
     get_sunday_schedule_records.clear()
+    get_wednesday_schedule_records.clear()
     load_crucible_config.clear()
     get_crucible_bookings_records.clear()
     with _WRITE_LOCK:
