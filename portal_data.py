@@ -798,7 +798,13 @@ def _is_special_session(meeting_day, session_type):
 
 def _is_cancelled_session(session_type):
     st_clean = str(session_type or "").strip()
-    return st_clean.upper() == "CANCELLED" or st_clean == portal_config.WEDNESDAY_TYPE_CANCELLED
+    st_upper = st_clean.upper()
+    return (
+        st_upper in ("CANCELLED", "CANCELED")
+        or st_clean == portal_config.WEDNESDAY_TYPE_CANCELLED
+        or "ملغى" in st_clean
+        or "ملغي" in st_clean
+    )
 
 
 def _resolve_session_badge(meeting_day, session_type):
@@ -2323,16 +2329,55 @@ def evaluate_sunday_eligibility(email_to_check, baghdad_tz):
 
 
 # ==========================================
-# 🔌 SPECIAL SESSION / PARALLEL ROOM NOTICE
+# 🔌 SPECIAL SESSION / PARALLEL ROOM / CANCELLATION NOTICE
 # ==========================================
 def get_active_room_notice(meetings_data, selected_meeting, today_date_str):
     """
-    Return a structured notice dict when Sunday is CRUCIBLE or CANCELLED in Schedule.
-    Returns None for regular open meetings (STEP_1, STEP_10, LITERATURE, BUSINESS, GULF_DAY, الأربعاء).
+    Return a structured notice dict when:
+      - Sunday is CANCELLED or CRUCIBLE in Schedule.
+      - Wednesday is CANCELLED ('اجتماع ملغى' / 'CANCELLED') in Schedule.
+    Returns None for all regular open meetings.
     """
-    if str(selected_meeting).strip() != "الأحد":
+    day_clean = str(selected_meeting).strip()
+    if day_clean not in ("الأحد", "الأربعاء"):
         return None
 
+    if day_clean == "الأربعاء":
+        wed_info = get_meeting_info(meetings_data, "الأربعاء")
+        if wed_info is None:
+            return None
+
+        wed_sheet_id = str(wed_info.get("Target Sheet ID", "")).strip()
+        if not wed_sheet_id:
+            return None
+
+        entry = get_wednesday_schedule_entry(wed_sheet_id, today_date_str)
+        if not entry:
+            return None
+
+        if _is_cancelled_session(entry.get("Session_Type", "")):
+            title = entry.get("Display_Title") or "اجتماع الأربعاء ملغى لهذا الأسبوع"
+            details = str(entry.get("Reading_Details", "")).strip()
+            holiday = str(entry.get("Holiday_Note", "")).strip()
+            extra_lines = []
+            if holiday:
+                extra_lines.append(f"🌙 **المناسبة:** {holiday}")
+            if details and details != title:
+                extra_lines.append(f"📝 **التفاصيل:** {details}")
+            extra_block = ("\n\n" + "\n\n".join(extra_lines)) if extra_lines else ""
+            return {
+                "session_type": "CANCELLED",
+                "display_title": title,
+                "allow_parallel": False,
+                "parallel_link": "",
+                "message": (
+                    f"⏸️ **{title}.**{extra_block}\n\n"
+                    "✅ **إعفاء تام من الغياب:** جميع أعضاء اجتماع الأربعاء معفيّون تلقائياً من احتساب الغياب لهذا الأسبوع."
+                ),
+            }
+        return None
+
+    # Sunday ('الأحد')
     sun_info = get_meeting_info(meetings_data, "الأحد")
     if sun_info is None:
         return None
@@ -2346,15 +2391,24 @@ def get_active_room_notice(meetings_data, selected_meeting, today_date_str):
         return None
 
     session_type = entry.get("Session_Type", "REGULAR")
-    if session_type == "CANCELLED":
+    if _is_cancelled_session(session_type):
+        title = entry.get("Display_Title") or "اجتماع الأحد ملغى لهذا الأسبوع"
+        details = str(entry.get("Reading_Details", "")).strip()
+        holiday = str(entry.get("Holiday_Note", "")).strip()
+        extra_lines = []
+        if holiday:
+            extra_lines.append(f"🌙 **المناسبة:** {holiday}")
+        if details and details != title:
+            extra_lines.append(f"📝 **التفاصيل:** {details}")
+        extra_block = ("\n\n" + "\n\n".join(extra_lines)) if extra_lines else ""
         return {
             "session_type": "CANCELLED",
-            "display_title": entry.get("Display_Title") or "اجتماع ملغى",
+            "display_title": title,
             "allow_parallel": False,
             "parallel_link": "",
             "message": (
-                f"⏸️ **{entry.get('Display_Title') or 'اجتماع الأحد ملغى لهذا الأسبوع'}.**\n\n"
-                "جميع أعضاء اجتماع الأحد معفيّون تلقائياً من احتساب الغياب لهذا الأسبوع."
+                f"⏸️ **{title}.**{extra_block}\n\n"
+                "✅ **إعفاء تام من الغياب:** جميع أعضاء اجتماع الأحد معفيّون تلقائياً من احتساب الغياب لهذا الأسبوع."
             ),
         }
 
