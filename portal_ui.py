@@ -1,3 +1,4 @@
+import html
 import json
 
 import streamlit as st
@@ -239,6 +240,290 @@ def show_registration_popup(popup_data):
     ):
         st.session_state.pop("reg_popup_data", None)
         st.rerun()
+
+
+# ==========================================
+# 📌 UPCOMING MEETING TOPIC, DATE & TIME CARD
+# ==========================================
+def render_upcoming_meeting_card(upcoming_details):
+    """
+    Compact, mobile-friendly RTL card showing the next upcoming meeting's
+    day/name, topic/title, reading details, Gregorian + Hijri dates, holiday note,
+    and reference (Baghdad/Riyadh) + local browser timezone start time.
+    Gracefully handles missing/fallback data and never raises exceptions.
+    """
+    if not upcoming_details or not isinstance(upcoming_details, dict):
+        return
+
+    try:
+        day_name = str(upcoming_details.get("day_name", "")).strip() or "الأربعاء"
+        meeting_title = str(upcoming_details.get("meeting_title", "")).strip() or f"اجتماع {day_name}"
+        date_iso = str(upcoming_details.get("date_iso", "")).strip()
+        hijri_date = str(upcoming_details.get("hijri_date", "")).strip()
+        holiday_note = str(upcoming_details.get("holiday_note", "")).strip()
+        session_badge = str(upcoming_details.get("session_badge", "")).strip()
+        display_title = str(upcoming_details.get("display_title", "")).strip() or meeting_title
+        reading_details = str(upcoming_details.get("reading_details", "")).strip()
+        duration = str(upcoming_details.get("duration", "")).strip()
+        is_special = bool(upcoming_details.get("is_special", False))
+        is_cancelled = bool(upcoming_details.get("is_cancelled", False))
+        is_fallback = bool(upcoming_details.get("is_fallback", False))
+
+        sched_meta = portal_config.MEETING_SCHEDULES.get(
+            day_name, portal_config.MEETING_SCHEDULES["الأربعاء"]
+        )
+        start_dt = upcoming_details.get("start_dt")
+        open_dt = upcoming_details.get("open_dt")
+
+        ref_start_str = portal_config.format_arabic_12h(*sched_meta["start"])
+        ref_open_str = portal_config.format_arabic_12h(*sched_meta["open"])
+        start_ms = int(start_dt.timestamp() * 1000) if start_dt is not None else 0
+        open_ms = int(open_dt.timestamp() * 1000) if open_dt is not None else 0
+
+        # Theme accent selection (high-contrast self-contained card, works in both light & dark modes)
+        if is_cancelled:
+            accent_color = "#dc2626"
+            pill_bg = "#fee2e2"
+            pill_fg = "#991b1b"
+            day_icon = "🚫"
+        elif is_special:
+            accent_color = "#d97706"
+            pill_bg = "#fef3c7"
+            pill_fg = "#92400e"
+            day_icon = "🔥" if day_name == "الأحد" else "🛠️"
+        elif day_name == "الأحد":
+            accent_color = "#2563eb"
+            pill_bg = "#dbeafe"
+            pill_fg = "#1e40af"
+            day_icon = "🔒"
+        else:
+            accent_color = "#059669"
+            pill_bg = "#d1fae5"
+            pill_fg = "#065f46"
+            day_icon = "📖"
+
+        # Escape all user/sheet-provided text for safe HTML injection
+        esc_meeting_title = html.escape(meeting_title)
+        esc_display_title = html.escape(display_title)
+        esc_reading = html.escape(reading_details)
+        esc_date_iso = html.escape(date_iso)
+        esc_hijri = html.escape(hijri_date)
+        esc_holiday = html.escape(holiday_note)
+        esc_duration = html.escape(duration)
+        esc_badge = html.escape(session_badge)
+
+        show_special_badge = bool(session_badge) and (
+            is_special or is_cancelled or (session_badge != display_title and session_badge != meeting_title)
+        )
+        special_badge_html = (
+            f'<span class="type-pill">{esc_badge}</span>'
+            if show_special_badge
+            else ""
+        )
+
+        if esc_reading:
+            reading_html = f'<div class="topic-reading">📚 {esc_reading}</div>'
+        elif is_fallback:
+            reading_html = '<div class="topic-reading muted">سيتم عرض تفاصيل موضوع الجلسة فور توفر جدول هذا الأسبوع.</div>'
+        else:
+            reading_html = ""
+
+        holiday_html = (
+            f'<span class="holiday-pill">🌙 {esc_holiday}</span>'
+            if esc_holiday
+            else ""
+        )
+
+        hijri_part = f'<span class="meta-sep">•</span><span>🌙 {esc_hijri}</span>' if esc_hijri else ""
+        duration_part = f'<span class="meta-sep">•</span><span>⏱️ {esc_duration}</span>' if esc_duration else ""
+
+        payload = {
+            "startMs": start_ms,
+            "openMs": open_ms,
+            "cityMap": portal_config.ARABIC_CITY_NAMES,
+        }
+        payload_json = json.dumps(payload, ensure_ascii=False)
+
+        # Dynamic compact height to prevent vertical clipping on mobile while avoiding empty gaps
+        card_height = 148
+        if esc_reading:
+            card_height += 32 if len(reading_details) <= 68 else 52
+        elif is_fallback:
+            card_height += 26
+        if esc_holiday:
+            card_height += 28
+
+        html_code = f"""
+        <!DOCTYPE html>
+        <html lang="ar" dir="rtl">
+        <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>
+            * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Cairo", sans-serif; }}
+            html, body {{ margin: 0; padding: 2px 0; background: transparent; direction: rtl; overflow: hidden; }}
+            .upcoming-card {{
+                background: #f8fafc;
+                color: #0f172a;
+                border: 1px solid #cbd5e1;
+                border-right: 5px solid {accent_color};
+                border-radius: 12px;
+                padding: 12px 14px;
+                box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+            }}
+            .card-top {{
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                flex-wrap: wrap;
+                gap: 6px;
+            }}
+            .meeting-label {{
+                font-size: 12.5px;
+                font-weight: 800;
+                color: {accent_color};
+                display: inline-flex;
+                align-items: center;
+                gap: 5px;
+            }}
+            .type-pill {{
+                font-size: 11.5px;
+                font-weight: 800;
+                background: {pill_bg};
+                color: {pill_fg};
+                padding: 3px 9px;
+                border-radius: 999px;
+                border: 1px solid rgba(15, 23, 42, 0.08);
+            }}
+            .topic-title {{
+                font-size: 16.5px;
+                font-weight: 800;
+                color: #0f172a;
+                line-height: 1.4;
+            }}
+            .topic-reading {{
+                font-size: 13.5px;
+                font-weight: 600;
+                color: #334155;
+                background: #ffffff;
+                border: 1px solid #e2e8f0;
+                border-radius: 8px;
+                padding: 7px 10px;
+                line-height: 1.5;
+            }}
+            .topic-reading.muted {{
+                color: #64748b;
+                font-weight: 500;
+                font-size: 12.5px;
+            }}
+            .meta-row {{
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 6px;
+                font-size: 12.5px;
+                font-weight: 700;
+                color: #1e293b;
+            }}
+            .meta-sep {{
+                color: #94a3b8;
+                font-weight: 400;
+            }}
+            .time-row {{
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 6px;
+                font-size: 12.5px;
+                color: #334155;
+                padding-top: 6px;
+                border-top: 1px dashed #cbd5e1;
+                line-height: 1.5;
+            }}
+            .local-time-pill {{
+                background: #e0f2fe;
+                color: #075985;
+                font-weight: 800;
+                padding: 2px 8px;
+                border-radius: 6px;
+                font-size: 12px;
+                display: none;
+            }}
+            .holiday-row {{
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+            }}
+            .holiday-pill {{
+                font-size: 12px;
+                font-weight: 800;
+                background: #ecfdf5;
+                color: #065f46;
+                border: 1px solid #a7f3d0;
+                padding: 3px 9px;
+                border-radius: 999px;
+            }}
+        </style>
+        </head>
+        <body>
+            <div class="upcoming-card">
+                <div class="card-top">
+                    <div class="meeting-label">{day_icon} الاجتماع القادم: {esc_meeting_title}</div>
+                    {special_badge_html}
+                </div>
+                <div class="topic-title">{esc_display_title}</div>
+                {reading_html}
+                <div class="meta-row">
+                    <span>📅 {esc_date_iso}</span>
+                    {hijri_part}
+                    {duration_part}
+                </div>
+                {f'<div class="holiday-row">{holiday_html}</div>' if holiday_html else ''}
+                <div class="time-row">
+                    <span>🕒 يبدأ <b>{ref_start_str}</b> بتوقيت بغداد والرياض (تفتح القاعة {ref_open_str})</span>
+                    <span id="local-start-pill" class="local-time-pill"></span>
+                </div>
+            </div>
+            <script>
+                const DATA = {payload_json};
+                try {{
+                    if (DATA.startMs > 0) {{
+                        const userTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Baghdad";
+                        const cityLabel = DATA.cityMap[userTz] || userTz;
+                        const d = new Date(DATA.startMs);
+                        const parts = new Intl.DateTimeFormat('en-US', {{
+                            timeZone: userTz,
+                            hour12: false,
+                            hour: '2-digit',
+                            minute: '2-digit'
+                        }}).formatToParts(d);
+                        let h = 0, m = "00";
+                        for (const p of parts) {{
+                            if (p.type === 'hour') h = parseInt(p.value, 10);
+                            if (p.type === 'minute') m = p.value;
+                        }}
+                        if (h === 24) h = 0;
+                        const period = h >= 12 ? "مساءً" : "صباحاً";
+                        let h12 = h % 12;
+                        if (h12 === 0) h12 = 12;
+                        const localStartStr = h12 + ":" + m + " " + period;
+                        const pill = document.getElementById("local-start-pill");
+                        if (pill) {{
+                            pill.textContent = "🌍 توقيتك (" + cityLabel + "): " + localStartStr;
+                            pill.style.display = "inline-block";
+                        }}
+                    }}
+                }} catch (e) {{}}
+            </script>
+        </body>
+        </html>
+        """
+        components.html(html_code, height=card_height, scrolling=False)
+    except Exception:
+        return
 
 
 # ==========================================
