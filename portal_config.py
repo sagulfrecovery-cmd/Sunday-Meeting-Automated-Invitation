@@ -48,6 +48,22 @@ SCHEDULE_HEADERS = [
     "Service_Quarter",
 ]
 
+# Wednesday dedicated Schedule tab & legacy fallback tab
+WEDNESDAY_SCHEDULE_TAB_NAME = "Schedule"
+WEDNESDAY_LEGACY_MEETINGS_TAB_NAME = "Meetings"
+WEDNESDAY_SCHEDULE_HEADERS = [
+    "Date",
+    "Hijri_Date",
+    "Holiday_Note",
+    "Session_Type",
+    "Display_Title",
+    "Reading_Details",
+    "Duration",
+    "Reading_Counter",
+]
+
+SCHEDULE_VIEW_TARGET_YEAR = 2027
+
 CRUCIBLE_BOOKINGS_TAB_NAME = "Crucible_Bookings"
 CRUCIBLE_BOOKINGS_HEADERS = [
     "Crucible_Date",
@@ -145,6 +161,100 @@ SUNDAY_DEFAULT_READINGS = {
     "GULF_DAY": "اجتماع غير تقليدي للاحتفال بتأسيس زمالة الخليج والتحول من اجتماع إلى مجموعة",
     "CANCELLED": "الاجتماع ملغى لهذا الأسبوع مع إعفاء تام من الغياب",
 }
+
+# ==========================================
+# 📖 WEDNESDAY SCHEDULE TYPES, DEFAULTS & CANONICAL READING CYCLES
+# ==========================================
+WEDNESDAY_TYPE_WORKSHOP = "ورشة الخطوات"
+WEDNESDAY_TYPE_WHITE_BOOK = "قراءة من الكتاب الأبيض"
+WEDNESDAY_TYPE_BIG_BOOK = "قراءة من الكتاب الكبير"
+WEDNESDAY_TYPE_SPECIAL = "جلسة خاصة"
+WEDNESDAY_TYPE_CANCELLED = "اجتماع ملغى"
+
+WEDNESDAY_SESSION_TYPES = [
+    WEDNESDAY_TYPE_WORKSHOP,
+    WEDNESDAY_TYPE_WHITE_BOOK,
+    WEDNESDAY_TYPE_BIG_BOOK,
+    WEDNESDAY_TYPE_SPECIAL,
+    WEDNESDAY_TYPE_CANCELLED,
+]
+
+WEDNESDAY_SESSION_LABELS = {
+    WEDNESDAY_TYPE_WORKSHOP: "🛠️ ورشة الخطوات",
+    WEDNESDAY_TYPE_WHITE_BOOK: "📘 قراءة من الكتاب الأبيض",
+    WEDNESDAY_TYPE_BIG_BOOK: "📗 قراءة من الكتاب الكبير",
+    WEDNESDAY_TYPE_SPECIAL: "✨ جلسة خاصة",
+    WEDNESDAY_TYPE_CANCELLED: "🚫 اجتماع ملغى",
+    "STEP_WORKSHOP": "🛠️ ورشة الخطوات",
+    "WHITE_BOOK": "📘 قراءة من الكتاب الأبيض",
+    "BIG_BOOK": "📗 قراءة من الكتاب الكبير",
+    "SPECIAL": "✨ جلسة خاصة",
+    "CANCELLED": "🚫 اجتماع ملغى",
+    "REGULAR": "اجتماع الأربعاء",
+}
+
+WEDNESDAY_DEFAULT_TITLES = {
+    WEDNESDAY_TYPE_WORKSHOP: "ورشة الخطوات",
+    WEDNESDAY_TYPE_WHITE_BOOK: "قراءة من الكتاب الأبيض",
+    WEDNESDAY_TYPE_BIG_BOOK: "قراءة من الكتاب الكبير",
+    WEDNESDAY_TYPE_SPECIAL: "جلسة خاصة",
+    WEDNESDAY_TYPE_CANCELLED: "اجتماع ملغى",
+}
+
+WEDNESDAY_WORKSHOP_DETAILS = "جلسة تطبيق الخطوات الـ 12"
+WEDNESDAY_WORKSHOP_DURATION = "ساعتين إلى ثلاث ساعات"
+WEDNESDAY_REGULAR_DURATION = "90 دقيقة"
+
+WEDNESDAY_DEFAULT_READINGS = {
+    WEDNESDAY_TYPE_WORKSHOP: WEDNESDAY_WORKSHOP_DETAILS,
+    WEDNESDAY_TYPE_WHITE_BOOK: "قراءة متسلسلة من الكتاب الأبيض لزمالة مدمني الجنس المجهولين",
+    WEDNESDAY_TYPE_BIG_BOOK: "قراءة متسلسلة من الكتاب الكبير",
+    WEDNESDAY_TYPE_SPECIAL: "جلسة موضوعية خاصة يحددها ضمير المجموعة",
+    WEDNESDAY_TYPE_CANCELLED: "الاجتماع ملغى لهذا الأسبوع مع إعفاء تام من الغياب",
+}
+
+WEDNESDAY_DEFAULT_DURATIONS = {
+    WEDNESDAY_TYPE_WORKSHOP: WEDNESDAY_WORKSHOP_DURATION,
+    WEDNESDAY_TYPE_WHITE_BOOK: WEDNESDAY_REGULAR_DURATION,
+    WEDNESDAY_TYPE_BIG_BOOK: WEDNESDAY_REGULAR_DURATION,
+    WEDNESDAY_TYPE_SPECIAL: WEDNESDAY_REGULAR_DURATION,
+    WEDNESDAY_TYPE_CANCELLED: "0 دقيقة",
+}
+
+# Canonical 13-unit White Book reading loop (continuous across years)
+WEDNESDAY_WHITE_BOOK_CYCLE = [
+    "الاجتماعات – كيف تؤثر + تعريف الرصانة",
+    "المقدمة - قصة شخصية",
+    "المشكلة: السكر الجنسي + الشهوة القوة وراء الإدمان",
+    'المشكلة: الأساس الروحي للإدمان + ملحوظة عن استخدام مصطلح "روحاني"',
+    "الحل: البدء: خطوة صفر",
+    "كيف تُؤثِّر - الواقع العملي + التسليم — الخطوات واحد واثنان وثلاثة",
+    "تصويب الأضرار - الخطوات أربعة حتى عشرة",
+    "الخطوة أربعة + الخطوة خمسة",
+    "الخطوتان ستة وسبعة + الخطوتان ثمانية وتسعة",
+    "الخطوة عشرة + الخطوة أحد عشر",
+    "الخطوة اثنا عشر",
+    "التغلب على الشهوة والإغراء",
+    "الجزء الثالث رِفقة الرصانة: بدء مجموعة س.م جديدة",
+]
+
+# Canonical 14-unit Big Book reading loop (continuous across years)
+WEDNESDAY_BIG_BOOK_CYCLE = [
+    "تمهيد + المقدمات",
+    "رأي الطبيب",
+    "قصة بيل",
+    "هناك حل",
+    "المزيد عن إدمان الكحول",
+    "نحن اللا أدريون",
+    "كيف تُؤثِّر",
+    "الانتقال إلى التطبيق",
+    "العمل مع الآخرين",
+    "إلى الزوجات",
+    "الأسرة بعد ذلك",
+    "لأصحاب الأعمال",
+    "رؤية من أجلك",
+    "كابوس الطبيب بوب",
+]
 
 # ==========================================
 # ⏰ SINGLE SOURCE OF TRUTH: MEETING SCHEDULES (BAGHDAD TIME)
