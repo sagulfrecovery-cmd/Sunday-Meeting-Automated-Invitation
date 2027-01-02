@@ -12,6 +12,7 @@ import utils
 
 
 _SCHEDULE_TAB_NAME = "Schedule"
+_CRUCIBLE_CONFIG_TAB_NAME = "Crucible_Config"
 _AUTO_TOPUP_THRESHOLD_WEEKS = 8
 _AUTO_TOPUP_WEEKS_TO_ADD = 52
 
@@ -60,7 +61,7 @@ _SUN_DEFAULT_READINGS = {
     "STEP_1": "تُقرأ أسئلة جرد الشهوة الباطنة الـ 18 (تطبيق الخطوة الأولى)",
     "STEP_10": "تُقرأ الخطوة العاشرة كاملة من الكتاب الكبير مع مشاركة حيّة حول العيوب الأربعة",
     "LITERATURE": "قراءة متسلسلة من الكتاب المختار حالياً من قِبل المجموعة حتى إنهائه",
-    "CRUCIBLE": "جلسة خاصة بالتسجيل المسبق عبر Google Meet (ساعتان) — مع إتاحة قاعة للاجتماع الموازي وإعفاء الغياب",
+    "CRUCIBLE": "جلسة خاصة بالتسجيل المسبق عبر Google Meet (ساعتان) — مع إتاحة قاعة Zoom مخصّصة للاجتماع الموازي وإعفاء الغياب",
     "BUSINESS": "اجتماع العمل الربع سنوي لضمير المجموعة وتحديث الخدمة",
     "GULF_DAY": "اجتماع غير تقليدي للاحتفال بتأسيس زمالة الخليج والتحول من اجتماع إلى مجموعة",
     "CANCELLED": "الاجتماع ملغى لهذا الأسبوع مع إعفاء تام من الغياب",
@@ -253,7 +254,7 @@ def _get_hijri_holiday_note(hm, hd):
 
 
 # ==========================================
-# 🏷️ SUNDAY SESSION CLASSIFIER, SCHEDULE READER & AUTO-TOP-UP
+# 🏷️ SUNDAY SESSION CLASSIFIER, SCHEDULE & CRUCIBLE PARALLEL READER
 # ==========================================
 def _normalize_arabic(text):
     """Normalize Arabic letters and whitespace for reliable keyword matching."""
@@ -263,6 +264,90 @@ def _normalize_arabic(text):
     cleaned = cleaned.replace("ة", "ه").replace("ى", "ي")
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned
+
+
+def _parse_bool_flag(value, default=True):
+    if isinstance(value, bool):
+        return value
+    raw = str(value or "").strip().upper()
+    if raw in ("TRUE", "1", "YES", "Y", "نعم"):
+        return True
+    if raw in ("FALSE", "0", "NO", "N", "لا"):
+        return False
+    return default
+
+
+def _is_valid_http_url(url):
+    low = str(url or "").strip().lower()
+    return low.startswith("https://") or low.startswith("http://")
+
+
+def _resolve_parallel_link_from_meeting_info(meeting_info):
+    """Extract the parallel meeting URL from Master Sheet row using flexible column aliases."""
+    aliases = {"parallel meeting link", "parallel zoom link", "parallel link", "رابط الاجتماع الموازي"}
+    for key, val in (meeting_info or {}).items():
+        if str(key).strip().lower() in aliases:
+            cleaned = str(val or "").strip()
+            if cleaned and cleaned.lower() != "nan":
+                return cleaned
+    return ""
+
+
+def _load_sunday_crucible_parallel_settings(target_db, today_str, meeting_info):
+    """
+    Read Crucible_Config (if present) and Master Sheet to determine:
+      - allow_parallel (bool): whether the portal stays OPEN for the dedicated parallel Zoom room.
+      - parallel_link (str): per-date PARALLEL_LINK_OVERRIDE if active for today_str,
+        else Master Sheet's Parallel Meeting Link.
+      - link_source (str): 'Crucible_Config Override', 'Master Sheet', or 'MISSING'.
+    """
+    allow_parallel = True
+    override_for_date = ""
+    parallel_override = ""
+
+    try:
+        cfg_ws = utils.safe_execute(
+            lambda: target_db.worksheet(_CRUCIBLE_CONFIG_TAB_NAME),
+            label="open Sunday Crucible_Config tab",
+        )
+        cfg_values = utils.safe_execute(
+            lambda: cfg_ws.get_all_values(),
+            label="read Sunday Crucible_Config values",
+        )
+        for row in cfg_values[1:]:
+            if not row:
+                continue
+            k = str(row[0]).strip()
+            v = str(row[1]).strip() if len(row) > 1 else ""
+            if k == "PARALLEL_ZOOM_ENABLED":
+                allow_parallel = _parse_bool_flag(v, default=True)
+            elif k == "OVERRIDE_FOR_DATE":
+                override_for_date = _extract_iso_date(v)
+            elif k == "PARALLEL_LINK_OVERRIDE":
+                parallel_override = v
+    except gspread.exceptions.WorksheetNotFound:
+        pass
+    except Exception as exc:
+        print(f"⚠️ Could not read Crucible_Config (defaulting to parallel=True): {exc}")
+
+    master_parallel = _resolve_parallel_link_from_meeting_info(meeting_info)
+    if _is_valid_http_url(parallel_override) and (not override_for_date or override_for_date == today_str):
+        return {
+            "allow_parallel": allow_parallel,
+            "parallel_link": parallel_override,
+            "link_source": "Crucible_Config Override",
+        }
+    if _is_valid_http_url(master_parallel):
+        return {
+            "allow_parallel": allow_parallel,
+            "parallel_link": master_parallel,
+            "link_source": "Master Sheet",
+        }
+    return {
+        "allow_parallel": allow_parallel,
+        "parallel_link": "",
+        "link_source": "MISSING",
+    }
 
 
 def classify_sunday_session(topic_text):
@@ -321,7 +406,7 @@ def _row_matches_iso_date(raw_date_val, target_date_str):
 
 
 def _build_cancellation_notice_email(meeting_name, day_name, date_str, sched_entry):
-    """Build a clean RTL HTML cancellation notice draft for eligible Sunday members."""
+    """Build a clean RTL HTML full-cancellation notice draft for eligible Sunday members."""
     if hasattr(templates, "build_cancellation_notice_email"):
         return templates.build_cancellation_notice_email(meeting_name, day_name, date_str, sched_entry)
 
@@ -374,7 +459,41 @@ def _build_cancellation_notice_email(meeting_name, day_name, date_str, sched_ent
     return subject, body_html
 
 
-def _render_sunday_invite_email(today_name, today_str, display_date, meeting_topic, dyn_time_html, sched_entry):
+def _render_sunday_crucible_invite_email(today_name, today_str, display_date, dyn_time_html, sched_entry, allow_parallel):
+    """Build Sunday Crucible night notice (regular meeting cancelled + portal open for parallel Zoom room if enabled)."""
+    if hasattr(templates, "build_sunday_crucible_invite"):
+        return templates.build_sunday_crucible_invite(
+            today_name=today_name,
+            today_str=today_str,
+            display_date=display_date,
+            dyn_time_html=dyn_time_html,
+            allow_parallel=allow_parallel,
+            display_title=sched_entry.get("display_title", ""),
+            reading_details=sched_entry.get("reading_details", ""),
+            holiday_note=sched_entry.get("holiday_note", ""),
+            hijri_date=sched_entry.get("hijri_date", ""),
+            duration=sched_entry.get("duration", ""),
+        )
+    return _render_sunday_invite_email(
+        today_name,
+        today_str,
+        display_date,
+        sched_entry.get("topic", "اجتماع بوتقة التعافي"),
+        dyn_time_html,
+        sched_entry,
+        allow_parallel=allow_parallel,
+    )
+
+
+def _render_sunday_invite_email(
+    today_name,
+    today_str,
+    display_date,
+    meeting_topic,
+    dyn_time_html,
+    sched_entry,
+    allow_parallel=True,
+):
     """Call templates.build_sunday_invite with rich Schedule metadata when supported, else 5-arg fallback."""
     try:
         return templates.build_sunday_invite(
@@ -389,6 +508,7 @@ def _render_sunday_invite_email(today_name, today_str, display_date, meeting_top
             holiday_note=sched_entry.get("holiday_note", ""),
             hijri_date=sched_entry.get("hijri_date", ""),
             duration=sched_entry.get("duration", ""),
+            allow_parallel=allow_parallel,
         )
     except TypeError:
         return templates.build_sunday_invite(
@@ -795,7 +915,7 @@ def run_maintenance(client, meeting_info, baghdad_ctx):
 # 📩 SUNDAY INVITATION DRAFTS (INVITE DAY)
 # ==========================================
 def run_invites(client, master_spreadsheet, meeting_info, baghdad_ctx):
-    """Prepare Sunday Gmail invitation (or cancellation notice) drafts from Schedule and send admin summary."""
+    """Prepare Sunday Gmail invitation, Crucible parallel-room notice, or cancellation drafts from Schedule."""
     today_str = baghdad_ctx["today_str"]
     today_name = baghdad_ctx["today_name"]
 
@@ -897,6 +1017,7 @@ def run_invites(client, master_spreadsheet, meeting_info, baghdad_ctx):
                 if absences > 0:
                     warned_emails.append(email_addr)
 
+    # Branch 1: Full CANCELLED (holidays/emergencies — portal gate completely closed)
     if session_type == "CANCELLED":
         reason_line = sched_entry["reading_details"] or sched_entry["display_title"] or "اجتماع ملغى"
         holiday_line = f"\nالمناسبة: {sched_entry['holiday_note']}" if sched_entry["holiday_note"] else ""
@@ -954,6 +1075,83 @@ def run_invites(client, master_spreadsheet, meeting_info, baghdad_ctx):
         )
         return
 
+    # Branch 2: CRUCIBLE night (regular meeting cancelled; portal stays OPEN for dedicated parallel Zoom room if enabled)
+    if session_type == "CRUCIBLE":
+        parallel_cfg = _load_sunday_crucible_parallel_settings(target_db, today_str, meeting_info)
+        allow_parallel = parallel_cfg["allow_parallel"]
+        parallel_link = parallel_cfg["parallel_link"]
+        link_source = parallel_cfg["link_source"]
+
+        dyn_time_html = utils.get_dynamic_time_html(utc_time_str, today_str)
+        draft_result = {"drafted": [], "failed": [], "errors": []}
+
+        if valid_emails:
+            cruc_subject, cruc_body_html = _render_sunday_crucible_invite_email(
+                today_name,
+                today_str,
+                display_date,
+                dyn_time_html,
+                sched_entry,
+                allow_parallel=allow_parallel,
+            )
+            draft_result = utils.create_drafts_in_batches(
+                cruc_subject,
+                cruc_body_html,
+                valid_emails,
+                invite_method,
+                is_html=True,
+                static_to=config.STATIC_DRAFT_TO,
+            )
+
+        if allow_parallel and parallel_link:
+            parallel_status_line = f"مفتوحة (القاعة المخصّصة جاهزة عبر {link_source}: {parallel_link})"
+        elif allow_parallel and not parallel_link:
+            parallel_status_line = (
+                "⚠️ تنبيه عاجل: القاعة الموازية مفعّلة في Crucible_Config، لكن رابط Parallel Meeting Link "
+                "(أو PARALLEL_LINK_OVERRIDE) غير مضبوط! يُرجى إضافته قبل موعد الاجتماع."
+            )
+        else:
+            parallel_status_line = "مغلقة (PARALLEL_ZOOM_ENABLED = FALSE في Crucible_Config)"
+
+        err_section = ""
+        if draft_result["errors"]:
+            err_lines = "\n".join([f"- {e}" for e in draft_result["errors"]])
+            err_section = f"\n\n⚠️ أخطاء أثناء إنشاء المسودات:\n{err_lines}"
+
+        admin_subject = f"🔥 تقرير مسودات ليلة البوتقة: {meeting_name} ({today_str})"
+        admin_body = (
+            f"مرحباً فريق الإدارة،\n\n"
+            f"تم رصد أن اجتماع {meeting_name} بتاريخ ({today_str}) هو ليلة «بوتقة التعافي» (CRUCIBLE) في تبويب {sched_entry['source']}.\n"
+            f"• حالة بوابة القاعة الموازية لبقية الأعضاء: {parallel_status_line}\n"
+            f"• عدد الأعضاء المؤهلين الذين تم تجهيز المسودة لهم في Gmail: ({len(draft_result['drafted'])})\n"
+            f"• ملاحظة: تم توضيح إلغاء الاجتماع الاعتيادي، وحالة البوابة للقاعة المخصّصة، والإعفاء التام من الغياب في نص المسودة.\n"
+            f"• في متابعة صباح الغد (الإثنين): سيتم إعفاء جميع الأعضاء تلقائياً من الغياب مع شكر من حضر في القاعة الموازية."
+            f"{err_section}\n"
+        )
+        utils.send_email(admin_subject, admin_body, config.ADMIN_EMAILS)
+
+        run_status = "SUCCESS" if not draft_result["failed"] else "PARTIAL"
+        utils.record_run_log(
+            master_spreadsheet,
+            today_str,
+            meeting_day,
+            meeting_name,
+            "INVITE",
+            session_type="CRUCIBLE",
+            status=run_status,
+            details=(
+                f"CrucibleNoticeDrafted={len(draft_result['drafted'])}, "
+                f"Failed={len(draft_result['failed'])}, "
+                f"ParallelEnabled={allow_parallel}, LinkSource={link_source}"
+            ),
+        )
+        print(
+            f"🔥 Sunday CRUCIBLE ({today_str}) — prepared notice draft for "
+            f"{len(draft_result['drafted'])} eligible members (allow_parallel={allow_parallel}, link={link_source})."
+        )
+        return
+
+    # Branch 3: Regular / Step / Literature / Business / Gulf Day Sunday
     if not valid_emails:
         print(f"ℹ️ No eligible Sunday invite recipients for {meeting_name} ({today_str}).")
         utils.record_run_log(
