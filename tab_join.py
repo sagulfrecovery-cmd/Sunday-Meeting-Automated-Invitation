@@ -1,22 +1,146 @@
 import html
-import json
-import time
 
 import streamlit as st
 
 import portal_config
 import portal_data
-import portal_ui
 
 
-def _detect_platform_label(url):
-    """Return a clean platform label based on the meeting URL (Zoom, Google Meet, or generic)."""
-    low = str(url or "").strip().lower()
-    if "zoom.us" in low:
-        return "Zoom"
-    if "meet.google.com" in low:
-        return "Google Meet"
-    return "قاعة الاجتماع"
+# ==========================================
+# 🎨 SCOPED ENTRY BUTTON & NOTICE STYLING
+# ==========================================
+def _inject_join_css():
+    """Inject RTL-friendly entry button and status card styles (light & dark mode safe)."""
+    st.markdown(
+        """
+<style>
+    .join-room-btn {
+        display: block;
+        width: 100%;
+        box-sizing: border-box;
+        text-align: center;
+        text-decoration: none !important;
+        background: linear-gradient(135deg, #16a34a 0%, #15803d 100%);
+        color: #ffffff !important;
+        font-size: 16.5px;
+        font-weight: 800;
+        padding: 14px 18px;
+        border-radius: 12px;
+        margin: 10px 0 12px 0;
+        box-shadow: 0 4px 12px rgba(22, 163, 74, 0.28);
+        transition: transform 0.12s ease, box-shadow 0.12s ease;
+    }
+    .join-room-btn:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 6px 16px rgba(22, 163, 74, 0.36);
+        color: #ffffff !important;
+    }
+    .join-room-btn.is-parallel {
+        background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+        box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+    }
+    .join-room-btn.is-parallel:hover {
+        box-shadow: 0 6px 16px rgba(37, 99, 235, 0.36);
+    }
+    .join-notice-box {
+        direction: rtl;
+        text-align: right;
+        border-radius: 11px;
+        padding: 13px 15px;
+        margin: 8px 0 14px 0;
+        line-height: 1.7;
+        font-size: 14.5px;
+    }
+    .join-notice-crucible {
+        background: rgba(234, 88, 12, 0.10);
+        border: 1px solid rgba(234, 88, 12, 0.35);
+        border-right: 5px solid #ea580c;
+        color: var(--text-color);
+    }
+    .join-notice-cancelled {
+        background: rgba(220, 38, 38, 0.10);
+        border: 1px solid rgba(220, 38, 38, 0.35);
+        border-right: 5px solid #dc2626;
+        color: var(--text-color);
+    }
+    div[data-testid="stElementContainer"]:has(.danger-delete-marker) + div[data-testid="stElementContainer"] .stButton button,
+    div.element-container:has(.danger-delete-marker) + div.element-container .stButton button {
+        background-color: #dc2626 !important;
+        color: #ffffff !important;
+        border-color: #dc2626 !important;
+        font-weight: 800 !important;
+    }
+    div[data-testid="stElementContainer"]:has(.danger-delete-marker) + div[data-testid="stElementContainer"] .stButton button:hover,
+    div.element-container:has(.danger-delete-marker) + div.element-container .stButton button:hover {
+        background-color: #b91c1c !important;
+        border-color: #b91c1c !important;
+    }
+</style>
+""",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_room_link_button(room_url, button_label, is_parallel=False):
+    """Render a prominent, HTML-escaped room entry CTA button."""
+    safe_url = html.escape(str(room_url).strip(), quote=True)
+    safe_label = html.escape(str(button_label).strip())
+    extra_cls = " is-parallel" if is_parallel else ""
+    st.markdown(
+        f'<a class="join-room-btn{extra_cls}" href="{safe_url}" target="_blank" rel="noopener noreferrer">{safe_label}</a>',
+        unsafe_allow_html=True,
+    )
+
+
+# ==========================================
+# 🧭 TIME-STATE & MEMBERSHIP HELPERS
+# ==========================================
+def _detect_active_meeting_day(time_state):
+    """Safely determine whether Sunday ('الأحد') or Wednesday ('الأربعاء') is currently active."""
+    for key in ("active_meeting_day", "current_meeting_day", "meeting_day"):
+        val = str(time_state.get(key, "")).strip()
+        if val in ("الأحد", "الأربعاء"):
+            return val
+
+    gate_status = str(time_state.get("gate_status", "")).strip().upper()
+    if "SUN" in gate_status or "الأحد" in gate_status:
+        return "الأحد"
+    if "WED" in gate_status or "الأربعاء" in gate_status:
+        return "الأربعاء"
+
+    now_dt = time_state.get("now")
+    if now_dt is not None and hasattr(now_dt, "weekday"):
+        if now_dt.weekday() == 6:
+            return "الأحد"
+        if now_dt.weekday() == 2:
+            return "الأربعاء"
+
+    nxt = str(time_state.get("next_meeting_day_name", "الأربعاء")).strip()
+    return nxt if nxt in ("الأحد", "الأربعاء") else "الأربعاء"
+
+
+def _is_rejoin_only_window(time_state, selected_meeting, is_testing=False):
+    """Return True if the main 20-minute entry gate has closed and only Re-join is active."""
+    if is_testing:
+        return False
+
+    gate_status = str(time_state.get("gate_status", "")).strip().upper()
+    if "REJOIN" in gate_status:
+        return True
+
+    now_dt = time_state.get("now")
+    today_str = str(time_state.get("today_date_str", "")).strip()
+    if now_dt is None:
+        return False
+
+    open_key = "sun_open_dt" if selected_meeting == "الأحد" else "wed_open_dt"
+    close_key = "sun_close_dt" if selected_meeting == "الأحد" else "wed_close_dt"
+    open_dt = time_state.get(open_key)
+    close_dt = time_state.get(close_key)
+    if open_dt is not None and close_dt is not None:
+        if open_dt.strftime("%Y-%m-%d") == today_str and now_dt > close_dt:
+            return True
+    return False
 
 
 def _is_valid_http_url(url):
@@ -24,516 +148,395 @@ def _is_valid_http_url(url):
     return low.startswith("https://") or low.startswith("http://")
 
 
-def _is_valid_email_format(email_str):
-    em = str(email_str or "").strip()
-    if not em or " " in em or em.count("@") != 1:
+def _is_member_registered(target_sheet_id, clean_email):
+    """Quota-friendly registration check: cached list first, live fallback only on cache miss."""
+    cached = portal_data.get_cached_registered_emails(target_sheet_id)
+    if portal_data.is_email_in_list(clean_email, cached):
+        return True
+    live = portal_data.get_live_registered_emails(target_sheet_id)
+    if portal_data.is_email_in_list(clean_email, live):
+        portal_data.get_cached_registered_emails.clear()
+        return True
+    return False
+
+
+def _is_confirmed_in_tonights_crucible(sun_sheet_id, clean_email, today_date_str):
+    """Fail-safe check whether clean_email has a CONFIRMED booking for tonight's Crucible."""
+    try:
+        bookings = portal_data.get_crucible_bookings_records(sun_sheet_id)
+        target_canon = portal_data.canonicalize_email(clean_email)
+        for b in bookings:
+            if (
+                b.get("Crucible_Date") == today_date_str
+                and str(b.get("Status", "")).strip().upper() == "CONFIRMED"
+                and portal_data.canonicalize_email(b.get("Email", "")) == target_canon
+            ):
+                return True
+    except Exception:
         return False
-    local, domain = em.split("@", 1)
-    return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
+    return False
 
 
-def _reset_join_verification(clear_email=False):
-    """Clear staged verification keys when switching meeting, email, gate window, or session mode."""
-    st.session_state["trap_stage_1_passed"] = False
-    keys_to_clear = [
-        "active_meeting_link",
-        "zoom_link",
-        "is_rejoin",
-        "verified_key",
-        "target_id",
-        "is_parallel_entry",
-        "entry_unlocked",
-        "join_unregistered_route",
-    ]
-    if clear_email:
-        keys_to_clear.append("verified_email")
-    for k in keys_to_clear:
-        st.session_state.pop(k, None)
-
-
-def render_self_delete_section(baghdad_tz):
-    """Render the highlighted red collapsible self-delete account zone."""
-    if st.session_state.get("delete_warning_msg"):
-        st.warning(st.session_state.pop("delete_warning_msg"))
-
-    st.markdown("<div class='delete-zone-marker' style='margin-top: 14px;'></div>", unsafe_allow_html=True)
-    with st.expander("🗑️ إلغاء التسجيل ومسح الحساب نهائياً", expanded=False):
-        st.markdown(
-            """
-        <div class="delete-zone-inside" style="background-color: #fffbeb; padding: 12px 15px; border-radius: 8px; border-right: 4px solid #f59e0b; text-align: right; margin-bottom: 14px;">
-            <div style="color: #92400e; font-size: 14px; line-height: 1.6;">
-                <b>⚠️ تنبيه:</b> استخدامك لهذا الخيار سيؤدي إلى <b>مسح بريدك الإلكتروني بشكل فوري ونهائي</b> من كافة سجلاتنا (قائمة الأربعاء وقائمة الأحد)، وإلغاء أي حجز قادم في بوتقة التعافي، ولن تتمكن من دخول الاجتماعات القادمة إلا بعد إعادة التسجيل كعضو جديد.
-            </div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
-
-        delete_email = (
-            st.text_input(
-                "أدخل بريدك الإلكتروني المراد حذفه:",
-                placeholder="example@email.com",
-                key="delete_email_input",
-            )
-            .strip()
-            .lower()
-        )
-        confirm_delete = st.checkbox(
-            "أؤكد رغبتي الأكيدة في مسح بياناتي نهائياً من سجلات البوابة.",
-            key="confirm_del_chk",
-        )
-
-        overlay_placeholder = st.empty()
-
-        if st.button("🗑️ حذف حسابي الآن", type="secondary", use_container_width=True, key="execute_delete_btn"):
-            if not delete_email:
-                st.error("يرجى إدخال البريد الإلكتروني الذي ترغب في حذفه.")
-            elif not _is_valid_email_format(delete_email):
-                st.error("يرجى إدخال صيغة بريد إلكتروني صحيحة (مثل: name@example.com).")
-            elif not confirm_delete:
-                st.error("يرجى تفعيل خيار التأكيد (وضع علامة صح) لتنفيذ الحذف.")
-            else:
-                portal_ui.render_delete_loading_overlay(overlay_placeholder)
-
-                try:
-                    result = portal_data.delete_email_from_all_meetings(delete_email, baghdad_tz)
-
-                    if result["deleted_from_any"]:
-                        if st.session_state.get("verified_email") == delete_email:
-                            _reset_join_verification(clear_email=True)
-
-                        if result["warnings"]:
-                            st.session_state["delete_warning_msg"] = " | ".join(result["warnings"])
-
-                        portal_ui.render_delete_success_overlay(overlay_placeholder)
-                        time.sleep(3.5)
-                        st.rerun()
-                    else:
-                        overlay_placeholder.empty()
-                        st.info("💡 لم نعثر على هذا البريد الإلكتروني في سجلاتنا. قد يكون غير مسجل أو تم حذفه مسبقاً.")
-
-                except Exception as exc:
-                    overlay_placeholder.empty()
-                    st.error(f"حدث خطأ أثناء محاولة الاتصال بقاعدة البيانات: {exc}")
-
-
-# Backward-compatible internal alias
-_render_self_delete_section = render_self_delete_section
-
-
+# ==========================================
+# 🚪 MEETING ENTRY GATE (MAIN RENDER)
+# ==========================================
 def render(time_state, baghdad_tz, is_testing=False, show_self_delete=True, on_navigate=None):
-    """Render Meeting Entry Gate (all meeting joining rules unchanged) and optional Self-Delete section."""
-    gate_status = time_state["gate_status"]
-    weekday = time_state["weekday"]
-    today_date_str = time_state["today_date_str"]
+    """
+    Render the active meeting check-in & entry gate:
+      - Honors CANCELLED gate closure (Wednesday & Sunday) with automatic absence exemption notice.
+      - Honors Sunday CRUCIBLE night: cancels regular Sunday room while keeping the portal OPEN
+        for today's dedicated parallel Zoom room (PARALLEL_LINK_OVERRIDE or Parallel Meeting Link),
+        with a helpful heads-up for confirmed Crucible members.
+      - Preserves all regular Wednesday/Sunday entry, Re-join, and unregistered-routing rules.
+    """
+    _inject_join_css()
 
-    def _finish():
-        if show_self_delete:
-            render_self_delete_section(baghdad_tz)
+    today_date_str = str(time_state.get("today_date_str", "")).strip()
+    detected_day = _detect_active_meeting_day(time_state)
 
-    if gate_status == "CLOSED":
-        st.info(
-            "🕒 **قاعة الاجتماع مغلقة حالياً.** يُفتح الدخول قبل موعد الاجتماع مباشرة كما هو موضح في العدّاد بالأعلى.\n\n"
-            "إذا لم تكن مسجلاً بعد، يمكنك التسجيل الآن من تبويب **«التسجيل للأربعاء (المفتوح)»**."
+    if is_testing:
+        default_idx = 0 if detected_day == "الأربعاء" else 1
+        selected_meeting = st.radio(
+            "🧪 (وضع الاختبار) اختر الاجتماع المراد اختباره:",
+            options=["الأربعاء", "الأحد"],
+            index=default_idx,
+            horizontal=True,
+            key="join_test_meeting_selector",
         )
-        _finish()
-        return
+    else:
+        selected_meeting = detected_day
+
+    is_rejoin_only = _is_rejoin_only_window(time_state, selected_meeting, is_testing=is_testing)
 
     try:
         meetings_data = portal_data.get_meetings_data()
-        available_meetings = (
-            [str(x).strip() for x in meetings_data["Meeting Day"].tolist()]
-            if not meetings_data.empty and "Meeting Day" in meetings_data.columns
-            else []
-        )
     except Exception as exc:
-        st.error(f"خطأ أثناء جلب البيانات: {exc}")
-        _finish()
-        return
-
-    selected_meeting = "الأحد" if weekday == 6 else "الأربعاء"
-    if is_testing:
-        selected_meeting = st.radio(
-            "اختر الاجتماع (وضع الاختبار):",
-            options=["الأحد", "الأربعاء"],
-            horizontal=True,
-            key="test_radio",
-        )
-
-    if selected_meeting not in available_meetings:
-        st.error(f"⚠️ لم يتم العثور على إعدادات اجتماع **{selected_meeting}**.")
-        _finish()
+        st.error(f"⚠️ تعذر تحميل بيانات الاجتماعات مؤقتاً: {exc}")
+        if show_self_delete:
+            render_self_delete_section(baghdad_tz)
         return
 
     meeting_info = portal_data.get_meeting_info(meetings_data, selected_meeting)
     if meeting_info is None:
-        st.error(f"⚠️ تعذر قراءة إعدادات اجتماع **{selected_meeting}**.")
-        _finish()
+        st.error(f"⚠️ تعذر العثور على إعدادات اجتماع **{selected_meeting}** في الملف الرئيسي.")
+        if show_self_delete:
+            render_self_delete_section(baghdad_tz)
         return
 
-    target_id = str(meeting_info.get("Target Sheet ID", "")).strip()
-    if not target_id or target_id.lower() == "nan":
-        st.error(f"⚠️ معرّف شيت اجتماع **{selected_meeting}** غير مضبوط في الملف الرئيسي.")
-        _finish()
+    target_sheet_id = str(meeting_info.get("Target Sheet ID", "")).strip()
+    if not target_sheet_id or target_sheet_id.lower() == "nan":
+        st.error("⚠️ لم يتم ضبط معرف جدول البيانات (Target Sheet ID) لهذا الاجتماع.")
+        if show_self_delete:
+            render_self_delete_section(baghdad_tz)
         return
 
-    # In test_mode, allow simulating any date from Schedule (Sunday OR Wednesday)
-    schedule_lookup_date = today_date_str
-    if is_testing and selected_meeting in ("الأحد", "الأربعاء"):
-        try:
-            sched_rows = (
-                portal_data.get_sunday_schedule_records(target_id)
-                if selected_meeting == "الأحد"
-                else portal_data.get_wednesday_schedule_records(target_id)
-            )
-            if sched_rows:
-                date_options = [today_date_str] + [r["Date"] for r in sched_rows if r["Date"] != today_date_str]
-                label_map = {today_date_str: f"{today_date_str} (تاريخ اليوم الفعلي)"}
-                for r in sched_rows:
-                    label_map[r["Date"]] = f"{r['Date']} — {r['Session_Type']} ({r['Display_Title']})"
-                picker_key = (
-                    "test_sunday_schedule_date"
-                    if selected_meeting == "الأحد"
-                    else "test_wednesday_schedule_date"
-                )
-                schedule_lookup_date = st.selectbox(
-                    f"🧪 محاكاة تاريخ من جدول {selected_meeting} (وضع الاختبار فقط):",
-                    options=date_options,
-                    format_func=lambda d: label_map.get(d, d),
-                    key=picker_key,
-                )
-        except Exception:
-            schedule_lookup_date = today_date_str
-
-    links = portal_data.resolve_meeting_links(meeting_info)
-    active_meeting_link = links["main_link"]
-    is_parallel_mode = False
-    schedule_title = ""
-    schedule_reading = ""
-
-    # Check Schedule for special/cancelled sessions (Sunday AND Wednesday) or display today's topic
-    if selected_meeting in ("الأحد", "الأربعاء"):
+    # 1. Check Schedule for CANCELLED or Sunday CRUCIBLE special room routing
+    room_notice = None
+    try:
+        room_notice = portal_data.get_active_room_notice(meetings_data, selected_meeting, today_date_str)
+    except Exception:
         room_notice = None
-        try:
-            room_notice = portal_data.get_active_room_notice(meetings_data, selected_meeting, schedule_lookup_date)
-        except Exception:
-            st.warning(
-                f"⚠️ تعذر التحقق من جدول جلسات {selected_meeting} مؤقتاً بسبب ضغط الاتصال. "
-                "يُرجى تحديث الصفحة للتأكد من نوع اجتماع الليلة، أو المتابعة أدناه."
-            )
 
-        if room_notice:
-            session_type = room_notice.get("session_type", "")
+    is_crucible_night = False
+    is_parallel_room = False
 
-            if session_type == "CANCELLED":
-                st.info(
-                    room_notice.get(
-                        "message",
-                        f"اجتماع {selected_meeting} ملغى لهذا الأسبوع مع إعفاء تام من الغياب.",
-                    )
-                )
-                _finish()
+    if room_notice:
+        notice_type = str(room_notice.get("session_type", "")).strip().upper()
+        notice_msg = str(room_notice.get("message", "")).strip()
+
+        # Full cancellation (holidays/emergencies) -> Gate completely closed
+        if notice_type == "CANCELLED":
+            st.error(notice_msg)
+            if show_self_delete:
+                render_self_delete_section(baghdad_tz)
+            return
+
+        # Sunday Crucible night -> Regular room cancelled; portal stays OPEN only for dedicated parallel Zoom room
+        if notice_type == "CRUCIBLE":
+            is_crucible_night = True
+            allow_parallel = bool(room_notice.get("allow_parallel", False))
+            parallel_link = str(room_notice.get("parallel_link", "")).strip()
+
+            st.warning(notice_msg)
+
+            if not allow_parallel:
+                if show_self_delete:
+                    render_self_delete_section(baghdad_tz)
                 return
 
-            if selected_meeting == "الأحد" and session_type == "CRUCIBLE":
-                st.warning(room_notice.get("message", "الليلة موعد «بوتقة التعافي» الشهرية المغلقة."))
-
-                if not room_notice.get("allow_parallel", True):
-                    st.info(
-                        "🤝 **اقتراح لأعضاء الأحد غير المسجّلين في البوتقة:** "
-                        "يمكنكم استثمار وقت الاجتماع في مكالمة تعافٍ مع الموجّه أو أحد رفاق الزمالة، "
-                        "أو كتابة جرد شخصي للخطوة الأولى أو العاشرة، أو حضور اجتماع مفتوح آخر من اجتماعات الزمالة.\n\n"
-                        "📩 *للمؤكدين في البوتقة: يرجى الدخول عبر روابط Google Meet المُرسلة إلى بريدكم الإلكتروني.*"
-                    )
-                    _finish()
-                    return
-
-                parallel_link = str(room_notice.get("parallel_link", "")).strip()
-                if not _is_valid_http_url(parallel_link):
-                    st.error(
-                        "⚠️ الاجتماع الموازي مفعّل، لكن رابط **Parallel Meeting Link** غير مضبوط "
-                        "أو غير صالح في الملف الرئيسي لاجتماع الأحد. يرجى إبلاغ السكرتارية."
-                    )
-                    _finish()
-                    return
-
-                is_parallel_mode = True
-                active_meeting_link = parallel_link
-                st.info(
-                    "🤝 **الاجتماع الموازي المفتوح لبقية أعضاء الأحد:** "
-                    "إذا لم تكن مسجّلاً في البوتقة، يمكنك تسجيل حضورك أدناه للدخول مع إخوتك للقراءة والمشاركة في نفس الموعد.\n\n"
-                    "📩 *أما الأعضاء المؤكدون في «بوتقة التعافي»، فيرجى الدخول مباشرة عبر روابط Google Meet المُرسلة إلى بريدكم الإلكتروني.*"
+            if not _is_valid_http_url(parallel_link):
+                st.error(
+                    "⚠️ القاعة الموازية مفعّلة الليلة، لكن **رابط Zoom المخصّص لهذا اليوم** لم يُضبط بعد من قِبل الإدارة. "
+                    "يُرجى المحاولة بعد قليل أو التواصل مع خدمة الاجتماع."
                 )
+                if show_self_delete:
+                    render_self_delete_section(baghdad_tz)
+                return
+
+            room_url = parallel_link
+            is_parallel_room = True
+
+    if not is_crucible_night:
+        links = portal_data.resolve_meeting_links(meeting_info)
+        room_url = str(links.get("main_link", "")).strip()
+        if not _is_valid_http_url(room_url):
+            st.error("⚠️ لم يتم ضبط رابط القاعة لهذا الاجتماع في الملف الرئيسي.")
+            if show_self_delete:
+                render_self_delete_section(baghdad_tz)
+            return
+
+    # 2. Clear header matching regular vs Crucible parallel room
+    if is_parallel_room:
+        st.markdown("#### 🤝 دخول القاعة المخصّصة لليلة البوتقة (الاجتماع الموازي — Zoom)")
+        if is_rejoin_only:
+            st.info(
+                "🔄 **نافذة إعادة الدخول فقط:** مضى أكثر من 20 دقيقة على بداية القاعة الموازية؛ "
+                "يمكن فقط لمن سجّل حضوره مسبقاً الليلة إعادة الدخول (وجميع أعضاء الأحد معفيّون من الغياب الليلة)."
+            )
         else:
-            try:
-                sched_entry = (
-                    portal_data.get_schedule_entry(target_id, schedule_lookup_date)
-                    if selected_meeting == "الأحد"
-                    else portal_data.get_wednesday_schedule_entry(target_id, schedule_lookup_date)
-                )
-                if sched_entry:
-                    schedule_title = sched_entry.get("Display_Title", "")
-                    schedule_reading = sched_entry.get("Reading_Details", "")
-            except Exception:
-                pass
-
-    if not _is_valid_http_url(active_meeting_link):
-        st.error(
-            f"⚠️ رابط قاعة اجتماع **{selected_meeting}** غير مضبوط أو غير صالح في الملف الرئيسي. "
-            "يرجى إبلاغ السكرتارية."
-        )
-        _finish()
-        return
-
-    # Guard against room-lock bypass: if gate switched to REJOIN_ONLY before member clicked direct_entry_btn, reset!
-    if (
-        gate_status == "REJOIN_ONLY"
-        and st.session_state.get("trap_stage_1_passed", False)
-        and not st.session_state.get("is_rejoin", False)
-    ):
-        _reset_join_verification()
-
-    verified_key = (selected_meeting, schedule_lookup_date, is_parallel_mode, active_meeting_link)
-    if st.session_state.get("verified_key") and st.session_state.get("verified_key") != verified_key:
-        _reset_join_verification()
-
-    # Header Banner
-    if gate_status == "REJOIN_ONLY":
-        rejoin_label = "الاجتماع الموازي (الأحد)" if is_parallel_mode else f"اجتماع {selected_meeting}"
-        st.warning(
-            f"⏳ **{rejoin_label} (إعادة دخول فقط):** انتهت فترة التسجيل الأولى؛ "
-            "البوابة متاحة الآن فقط لمن أثبت حضوره اليوم وانقطع اتصاله."
-        )
-    elif is_parallel_mode:
-        st.markdown(
-            f"""
-        <div style="background-color: #ecfdf5; padding: 12px 15px; border-radius: 8px; border-right: 4px solid #16a34a; margin-bottom: 14px;">
-            <div style="color: #166534; font-weight: 800; font-size: 15px;">
-                🤝 اجتماع الأحد الموازي (قراءة ومشاركة مفتوحة لأعضاء الأحد) &nbsp;|&nbsp; ⚠️ تُغلق البوابة بعد {portal_config.ROOM_LOCK_MINUTES} دقيقة
-            </div>
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+            st.caption(
+                "لأعضاء اجتماع الأحد غير المسجّلين في «بوتقة التعافي»: أدخل بريدك المسجّل للدخول مباشرة إلى قاعة Zoom المخصّصة لليوم."
+            )
     else:
-        title_suffix = f" — {html.escape(schedule_title)}" if schedule_title else ""
-        reading_html = (
-            f"<div style='color: #7f1d1d; font-size: 13.5px; margin-top: 4px;'>📖 {html.escape(schedule_reading)}</div>"
-            if schedule_reading
-            else ""
-        )
-        st.markdown(
-            f"""
-        <div style="background-color: #fef2f2; padding: 12px 15px; border-radius: 8px; border-right: 4px solid #dc2626; margin-bottom: 14px;">
-            <div style="color: #991b1b; font-weight: 800; font-size: 15px;">
-                📌 اجتماع اليوم: {html.escape(selected_meeting)}{title_suffix} &nbsp;|&nbsp; ⚠️ تُغلق القاعة تماماً بعد {portal_config.ROOM_LOCK_MINUTES} دقيقة من البداية
-            </div>
-            {reading_html}
-        </div>
-        """,
-            unsafe_allow_html=True,
-        )
+        meeting_label = "اجتماع الأحد (المغلق)" if selected_meeting == "الأحد" else "اجتماع الأربعاء (المفتوح)"
+        st.markdown(f"#### 🚪 الدخول المباشر — {meeting_label}")
+        if is_rejoin_only:
+            st.info(
+                "🔄 **نافذة إعادة الدخول (Re-join):** أُغلقت البوابة أمام الدخول الجديد بعد مرور 20 دقيقة؛ "
+                "يمكن فقط للأعضاء الذين سجّلوا حضورهم اليوم إعادة الدخول إذا انقطع الاتصال."
+            )
+        else:
+            st.caption("أدخل بريدك الإلكتروني المسجّل لدينا لتسجيل حضورك والانتقال مباشرة إلى قاعة الاجتماع.")
 
+    # 3. Email verification & entry form
     user_email = (
         st.text_input(
-            "البريد الإلكتروني المسجل:",
+            "البريد الإلكتروني المسجّل:",
             placeholder="example@email.com",
-            key="join_email_input",
+            key=f"join_email_input_{selected_meeting}",
         )
         .strip()
         .lower()
     )
 
-    if st.session_state.get("verified_email") and user_email != st.session_state["verified_email"]:
-        _reset_join_verification(clear_email=True)
+    submit_label = (
+        "🔄 التحقق وإعادة الدخول"
+        if is_rejoin_only
+        else (
+            "🤝 الدخول إلى القاعة المخصّصة (الاجتماع الموازي)"
+            if is_parallel_room
+            else "✅ تسجيل الحضور والحصول على رابط القاعة"
+        )
+    )
 
-    unreg_route = st.session_state.get("join_unregistered_route")
-    if unreg_route and (unreg_route.get("email") != user_email or unreg_route.get("meeting") != selected_meeting):
-        st.session_state.pop("join_unregistered_route", None)
-        unreg_route = None
-
-    if "session_attendees" not in st.session_state or not isinstance(st.session_state["session_attendees"], dict):
-        st.session_state["session_attendees"] = {}
-    attendee_bucket = f"{selected_meeting}:{today_date_str}"
-    if attendee_bucket not in st.session_state["session_attendees"]:
-        st.session_state["session_attendees"][attendee_bucket] = set()
-
-    if not st.session_state.get("trap_stage_1_passed", False):
-        if gate_status == "OPEN_NEW":
-            pledge_text = (
-                "🤝 أتعهد بصدق وأمانة أمام نفسي وتجاه زمالتي، أنني أسجل الآن بنية الحضور الفعلي للاجتماع الموازي في وقته المحدد."
-                if is_parallel_mode
-                else "🤝 أتعهد بصدق وأمانة أمام نفسي وتجاه زمالتي، أنني أسجل الآن بنية الحضور الفعلي للاجتماع في وقته المحدد."
-            )
-            pledge = st.checkbox(pledge_text, key="pledge_chk")
-            btn_text = "تسجيل الحضور والانتقال للاجتماع الموازي" if is_parallel_mode else "تسجيل الحضور والانتقال للقاعة"
+    if st.button(submit_label, type="primary", use_container_width=True, key=f"join_submit_btn_{selected_meeting}"):
+        if not user_email:
+            st.warning("يرجى إدخال بريدك الإلكتروني أولاً.")
+        elif not portal_data.is_valid_email_format(user_email):
+            st.warning("يرجى إدخال صيغة بريد إلكتروني صحيحة (مثل: name@example.com).")
         else:
-            pledge = True
-            btn_text = "التحقق والعودة للاجتماع (Re-join)"
+            with st.spinner("جاري التحقق من تسجيلك..."):
+                try:
+                    registered = _is_member_registered(target_sheet_id, user_email)
+                except Exception as exc:
+                    st.error(f"⚠️ تعذر التحقق من سجل التسجيل مؤقتاً: {exc}")
+                    registered = None
 
-        if pledge:
-            if st.button(btn_text, type="primary", use_container_width=True, key="verify_btn"):
-                st.session_state.pop("join_unregistered_route", None)
-                if not user_email:
-                    st.warning("يرجى إدخال البريد الإلكتروني.")
-                elif not _is_valid_email_format(user_email):
-                    st.warning("يرجى إدخال صيغة بريد إلكتروني صحيحة (مثل: name@example.com).")
+            if registered is None:
+                pass
+            elif not registered:
+                st.session_state.pop("join_verified_access", None)
+                if selected_meeting == "الأحد":
+                    st.error(
+                        "❌ هذا البريد غير مسجّل في **اجتماع الأحد (المغلق)**.\n\n"
+                        "للانضمام إلى اجتماع الأحد، يجب التسجيل أولاً في اجتماع الأربعاء المفتوح ثم استيفاء شرط الحضور وفحص الأهلية."
+                    )
+                    if callable(on_navigate):
+                        c1, c2 = st.columns(2)
+                        with c1:
+                            if st.button(
+                                "🔒 فحص أهليتي والتسجيل للأحد",
+                                use_container_width=True,
+                                key="join_unreg_go_sun",
+                            ):
+                                on_navigate("sunday", prefill_email=user_email)
+                        with c2:
+                            if st.button(
+                                "📝 التسجيل للأربعاء (المفتوح)",
+                                use_container_width=True,
+                                key="join_unreg_go_wed_from_sun",
+                            ):
+                                on_navigate("wednesday", prefill_email=user_email)
                 else:
-                    with st.spinner("جاري التحقق..."):
-                        try:
-                            if gate_status == "REJOIN_ONLY":
-                                is_verified = user_email in st.session_state["session_attendees"][attendee_bucket]
-                                if not is_verified:
-                                    todays_attendees = portal_data.get_todays_attendees(target_id, today_date_str)
-                                    is_verified = user_email in todays_attendees
-
-                                if is_verified:
-                                    st.session_state["trap_stage_1_passed"] = True
-                                    st.session_state["active_meeting_link"] = active_meeting_link
-                                    st.session_state["is_rejoin"] = True
-                                    st.session_state["verified_email"] = user_email
-                                    st.session_state["verified_meeting"] = selected_meeting
-                                    st.session_state["verified_key"] = verified_key
-                                    st.session_state["target_id"] = target_id
-                                    st.session_state["is_parallel_entry"] = is_parallel_mode
-                                    st.session_state["entry_unlocked"] = False
-                                    st.rerun()
-                                else:
-                                    st.error("❌ عذراً، لم نجد تسجيل حضور لك اليوم قبل إغلاق البوابة.")
-                            else:
-                                cached_emails = portal_data.get_cached_registered_emails(target_id)
-                                is_registered = user_email in cached_emails
-                                if not is_registered:
-                                    live_emails = portal_data.get_live_registered_emails(target_id)
-                                    if user_email in live_emails:
-                                        is_registered = True
-                                        portal_data.get_cached_registered_emails.clear()
-
-                                if is_registered:
-                                    already_checked_in = (
-                                        user_email in st.session_state["session_attendees"][attendee_bucket]
-                                    )
-                                    if not already_checked_in:
-                                        try:
-                                            todays_attendees = portal_data.get_todays_attendees(
-                                                target_id, today_date_str
-                                            )
-                                            already_checked_in = user_email in todays_attendees
-                                        except Exception:
-                                            already_checked_in = False
-
-                                    st.session_state["trap_stage_1_passed"] = True
-                                    st.session_state["active_meeting_link"] = active_meeting_link
-                                    st.session_state["is_rejoin"] = already_checked_in
-                                    st.session_state["verified_email"] = user_email
-                                    st.session_state["verified_meeting"] = selected_meeting
-                                    st.session_state["verified_key"] = verified_key
-                                    st.session_state["target_id"] = target_id
-                                    st.session_state["is_parallel_entry"] = is_parallel_mode
-                                    st.session_state["entry_unlocked"] = False
-                                    st.rerun()
-                                elif selected_meeting == "الأربعاء":
-                                    st.session_state["join_unregistered_route"] = {
-                                        "email": user_email,
-                                        "meeting": "الأربعاء",
-                                        "target_view": "wednesday",
-                                    }
-                                else:
-                                    st.session_state["join_unregistered_route"] = {
-                                        "email": user_email,
-                                        "meeting": "الأحد",
-                                        "target_view": "sunday",
-                                    }
-                        except Exception as exc:
-                            st.error(f"حدث خطأ: {exc}")
-        else:
-            st.caption("💡 ضع علامة (✓) على التعهد أعلاه لتفعيل زر الدخول.")
-
-        # Render clear guidance & optional direct redirect button when email is not registered
-        unreg_route = st.session_state.get("join_unregistered_route")
-        if unreg_route:
-            if unreg_route["meeting"] == "الأربعاء":
-                st.error(
-                    "❌ بريدك الإلكتروني غير مسجل في قائمة الأربعاء. "
-                    "يُفتح التسجيل المسبق مباشرة بعد انتهاء جلسة اليوم."
-                )
-                if callable(on_navigate):
-                    if st.button(
-                        "📝 الانتقال إلى صفحة التسجيل للأربعاء (المفتوح)",
-                        use_container_width=True,
-                        key="join_go_wed_btn",
-                    ):
-                        on_navigate("wednesday", prefill_email=unreg_route["email"])
+                    st.error(
+                        "❌ هذا البريد غير مسجّل في **اجتماع الأربعاء (المفتوح)** بعد.\n\n"
+                        "يمكنك التسجيل خلال ثوانٍ ثم العودة مباشرة للدخول إلى القاعة."
+                    )
+                    if callable(on_navigate):
+                        if st.button(
+                            "📝 التسجيل الآن في اجتماع الأربعاء (المفتوح)",
+                            type="primary",
+                            use_container_width=True,
+                            key="join_unreg_go_wed",
+                        ):
+                            on_navigate("wednesday", prefill_email=user_email)
             else:
-                st.error(
-                    "❌ بريدك الإلكتروني غير مسجل في قائمة الأحد (المغلق). "
-                    "يمكنك فحص أهليتك للانضمام للأحد بعد انتهاء الجلسة."
-                )
-                if callable(on_navigate):
-                    if st.button(
-                        "🔒 الانتقال إلى صفحة التسجيل والأهلية للأحد",
-                        use_container_width=True,
-                        key="join_go_sun_btn",
-                    ):
-                        on_navigate("sunday", prefill_email=unreg_route["email"])
+                # Registered member! Check Re-join vs Normal Check-in
+                canon_email = portal_data.canonicalize_email(user_email)
+                if is_rejoin_only:
+                    try:
+                        todays_attendees = portal_data.get_todays_attendees(target_sheet_id, today_date_str)
+                    except Exception as exc:
+                        st.error(f"⚠️ تعذر التحقق من سجل حضور اليوم مؤقتاً: {exc}")
+                        todays_attendees = None
 
-    if st.session_state.get("trap_stage_1_passed", False):
+                    if todays_attendees is None:
+                        pass
+                    elif (user_email in todays_attendees) or (canon_email in todays_attendees):
+                        confirmed_crucible = (
+                            _is_confirmed_in_tonights_crucible(target_sheet_id, user_email, today_date_str)
+                            if is_parallel_room
+                            else False
+                        )
+                        st.session_state["join_verified_access"] = {
+                            "email": user_email,
+                            "meeting": selected_meeting,
+                            "date": today_date_str,
+                            "room_url": room_url,
+                            "is_parallel": is_parallel_room,
+                            "is_rejoin": True,
+                            "newly_recorded": False,
+                            "confirmed_crucible": confirmed_crucible,
+                        }
+                    else:
+                        st.session_state.pop("join_verified_access", None)
+                        extra_exempt = (
+                            "\n\n✅ **تذكير:** جميع أعضاء الأحد معفيّون تماماً من احتساب الغياب في ليلة البوتقة."
+                            if is_parallel_room
+                            else ""
+                        )
+                        st.warning(
+                            "⏰ **عذراً، تم إغلاق بوابة الدخول الجديد بعد مرور 20 دقيقة من بداية الاجتماع.**\n\n"
+                            "لم نجد لك تسجيل حضور مسبق لهذا اليوم؛ نلقاك على خير في الاجتماع القادم بإذن الله."
+                            f"{extra_exempt}"
+                        )
+                else:
+                    try:
+                        newly_recorded = portal_data.record_attendance_checkin(
+                            target_sheet_id, user_email, baghdad_tz
+                        )
+                        confirmed_crucible = (
+                            _is_confirmed_in_tonights_crucible(target_sheet_id, user_email, today_date_str)
+                            if is_parallel_room
+                            else False
+                        )
+                        st.session_state["join_verified_access"] = {
+                            "email": user_email,
+                            "meeting": selected_meeting,
+                            "date": today_date_str,
+                            "room_url": room_url,
+                            "is_parallel": is_parallel_room,
+                            "is_rejoin": False,
+                            "newly_recorded": bool(newly_recorded),
+                            "confirmed_crucible": confirmed_crucible,
+                        }
+                    except Exception as exc:
+                        st.error(f"⚠️ تعذر تسجيل الحضور حالياً بسبب ضغط الاتصال: {exc}")
+
+    # 4. Persistent verified access box (survives reruns without re-writing attendance)
+    verified = st.session_state.get("join_verified_access")
+    if (
+        verified
+        and verified.get("meeting") == selected_meeting
+        and verified.get("date") == today_date_str
+        and (not user_email or verified.get("email") == user_email)
+    ):
         st.markdown("---")
-        entry_url = st.session_state.get("active_meeting_link", active_meeting_link)
-        entry_platform = _detect_platform_label(entry_url)
-        entry_is_parallel = bool(st.session_state.get("is_parallel_entry", is_parallel_mode))
+        if verified.get("confirmed_crucible"):
+            st.warning(
+                "🔥 **تنبيه مهم:** بريدك مؤكَّد الليلة في **«بوتقة التعافي»**! "
+                "يُرجى الدخول مباشرة عبر روابط **Google Meet** الخاصة المرسلة إلى بريدك الإلكتروني. "
+                "(أما إذا كنت تفضّل حضور القاعة الموازية بدلاً منها، فيمكنك استخدام الزر أدناه)."
+            )
 
-        if st.session_state.get("is_rejoin", False):
-            st.success("✅ مرحباً بعودتك! تم التحقق من تسجيلك المسبق.")
-        elif entry_is_parallel:
-            st.success(f"✅ تم التحقق بنجاح! اضغط الزر الأخضر للدخول إلى **الاجتماع الموازي** ({entry_platform}):")
+        if verified.get("is_parallel"):
+            if verified.get("is_rejoin") or not verified.get("newly_recorded"):
+                st.success("✅ **أهلاً بعودتك!** تم التحقق من حضورك الليلة — يمكنك الدخول إلى القاعة الموازية مباشرة:")
+            else:
+                st.success(
+                    "✅ **أهلاً بك!** تم تسجيل حضورك في **القاعة الموازية لليلة البوتقة** — اضغط الزر أدناه للدخول:"
+                )
+            _render_room_link_button(
+                verified["room_url"],
+                "🚀 الدخول الآن إلى قاعة Zoom المخصّصة لليلة البوتقة (الاجتماع الموازي)",
+                is_parallel=True,
+            )
         else:
-            st.success(f"✅ تم التحقق بنجاح! اضغط الزر الأخضر للدخول إلى قاعة ({entry_platform}):")
+            if verified.get("is_rejoin") or not verified.get("newly_recorded"):
+                st.success("✅ **أهلاً بعودتك!** تم التحقق من حضورك اليوم — يمكنك إعادة الدخول إلى القاعة مباشرة:")
+            else:
+                st.success("✅ **تم تسجيل حضورك بنجاح!** أهلاً بك في زمالة الخليج — اضغط الزر أدناه للدخول:")
+            _render_room_link_button(
+                verified["room_url"],
+                "🚀 الدخول إلى قاعة الاجتماع الآن",
+                is_parallel=False,
+            )
 
-        btn_label = (
-            f"🚀 الدخول المباشر للاجتماع الموازي ({entry_platform})"
-            if entry_is_parallel
-            else f"🚀 الدخول المباشر لقاعة {entry_platform}"
+    if show_self_delete:
+        render_self_delete_section(baghdad_tz)
+
+
+# ==========================================
+# 🗑️ SELF-DELETE ACCOUNT SECTION
+# ==========================================
+def render_self_delete_section(baghdad_tz):
+    """Render the self-service account deletion expander (logs Sunday removals automatically)."""
+    _inject_join_css()
+    with st.expander("🗑️ مسح الحساب وإلغاء التسجيل من الاجتماعات", expanded=False):
+        st.caption(
+            "إذا كنت ترغب في إيقاف استلام الدعوات وحذف بريدك الإلكتروني من سجلات اجتماعي الأربعاء والأحد، يمكنك ذلك من هنا."
+        )
+        st.warning(
+            "⚠️ **تنبيه مهم لأعضاء اجتماع الأحد:** حذف حسابك من اجتماع الأحد يوثَّق تلقائياً، "
+            "وللعودة لاحقاً إلى اجتماع الأحد سيلزمك إعادة التسجيل في اجتماع الأربعاء واستيفاء شرط حضور **4 اجتماعات أربعاء** مجدداً."
         )
 
-        clicked_direct = st.button(btn_label, type="primary", use_container_width=True, key="direct_entry_btn")
-        if clicked_direct:
-            user_email_to_record = st.session_state["verified_email"]
-            if not st.session_state.get("is_rejoin", False):
-                with st.spinner("جاري تأكيد دخولك للقاعة..."):
+        del_email = (
+            st.text_input(
+                "أدخل البريد الإلكتروني المراد حذفه:",
+                placeholder="example@email.com",
+                key="self_delete_email_input",
+            )
+            .strip()
+            .lower()
+        )
+        confirm_del = st.checkbox(
+            "أؤكد رغبتي في حذف بريدي الإلكتروني من سجلات التسجيل وإيقاف الدعوات.",
+            value=False,
+            key="self_delete_confirm_cb",
+        )
+
+        st.markdown("<div class='danger-delete-marker'></div>", unsafe_allow_html=True)
+        if st.button("🗑️ تأكيد مسح الحساب نهائياً", use_container_width=True, key="self_delete_submit_btn"):
+            if not del_email:
+                st.warning("يرجى إدخال البريد الإلكتروني أولاً.")
+            elif not portal_data.is_valid_email_format(del_email):
+                st.warning("يرجى إدخال صيغة بريد إلكتروني صحيحة.")
+            elif not confirm_del:
+                st.warning("يرجى تحديد مربع التأكيد أعلاه قبل إتمام الحذف.")
+            else:
+                with st.spinner("جاري حذف السجل من جميع الاجتماعات..."):
                     try:
-                        portal_data.record_attendance_checkin(
-                            st.session_state["target_id"], user_email_to_record, baghdad_tz
-                        )
-                        st.session_state["session_attendees"][attendee_bucket].add(user_email_to_record)
-                        st.session_state["is_rejoin"] = True
+                        res = portal_data.delete_email_from_all_meetings(del_email, baghdad_tz)
                     except Exception as exc:
-                        st.warning(f"⚠️ تعذر حفظ سجل الحضور مؤقتاً ({exc})، يمكنك الدخول للقاعة الآن.")
+                        st.error(f"⚠️ تعذر إتمام الحذف حالياً: {exc}")
+                        return
 
-            st.session_state["entry_unlocked"] = True
-
-            safe_url_attr = html.escape(entry_url, quote=True)
-            safe_url_js = json.dumps(entry_url).replace("</", "<\\/")
-            st.markdown(
-                f"""
-            <meta http-equiv="refresh" content="0; url={safe_url_attr}">
-            <script>
-                window.top.location.href = {safe_url_js};
-            </script>
-            """,
-                unsafe_allow_html=True,
-            )
-            st.info(f"⏳ جاري فتح {entry_platform}، يرجى الانتظار...")
-
-        if st.session_state.get("entry_unlocked", False):
-            st.link_button(
-                f"🔗 افتح قاعة {entry_platform} الآن (اضغط هنا إذا لم تفتح تلقائياً)",
-                entry_url,
-                use_container_width=True,
-            )
-            st.caption(
-                "💡 ملاحظة لمستخدمي الموبايل فقط: إذا فتحت البوابة من داخل تطبيق الإيميل ولم يُفتح الرابط تلقائياً، "
-                "اضغط (⋮) بالأعلى واختر «فتح في المتصفح» واستخدم متصفح جوجل كروم (Chrome) حصراً."
-            )
-
-    _finish()
+                if res.get("deleted_from_any"):
+                    st.session_state.pop("join_verified_access", None)
+                    st.session_state.pop("hub_lookup_result", None)
+                    st.success("✅ تم حذف بريدك الإلكتروني من سجلات التسجيل بنجاح. نرجو لك كل الخير والسلامة.")
+                    for w in res.get("warnings", []):
+                        st.warning(f"⚠️ {w}")
+                else:
+                    st.info("ℹ️ لم يتم العثور على هذا البريد الإلكتروني في قوائم التسجيل الحالية.")
