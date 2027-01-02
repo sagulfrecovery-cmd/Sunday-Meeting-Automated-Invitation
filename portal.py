@@ -163,12 +163,10 @@ def _lookup_member_status(email_str, today_date_str):
 
 def _render_quick_links_row(key_prefix="home"):
     """Render clean slate quick-jump buttons in a responsive 2x2 grid for members."""
-    target_year = getattr(portal_config, "SCHEDULE_VIEW_TARGET_YEAR", 2027)
-
     st.markdown("<div class='neutral-row-marker'></div>", unsafe_allow_html=True)
     row1_c1, row1_c2 = st.columns(2)
     with row1_c1:
-        if st.button(f"📅 جدول {target_year}", use_container_width=True, key=f"{key_prefix}_quick_schedule"):
+        if st.button("📅 جدول الاجتماعات", use_container_width=True, key=f"{key_prefix}_quick_schedule"):
             _navigate_to("schedule")
     with row1_c2:
         if st.button("🔥 بوتقة التعافي", use_container_width=True, key=f"{key_prefix}_quick_crucible"):
@@ -188,7 +186,6 @@ def _render_closed_smart_front_door(time_state):
     """Render the One Front Door smart email router when the meeting gate is closed."""
     today_date_str = time_state["today_date_str"]
     next_day = time_state["next_meeting_day_name"]
-    target_year = getattr(portal_config, "SCHEDULE_VIEW_TARGET_YEAR", 2027)
 
     st.info(
         f"🕒 **قاعة الاجتماع مغلقة حالياً.** يُفتح الدخول المباشر تلقائياً قبل موعد اجتماع **{next_day}** القادم كما هو موضح في العدّاد بالأعلى."
@@ -196,7 +193,7 @@ def _render_closed_smart_front_door(time_state):
 
     st.markdown("<div class='neutral-btn-marker'></div>", unsafe_allow_html=True)
     if st.button(
-        f"📅 عرض جدول اجتماعات {target_year} الكامل (الأربعاء + الأحد)",
+        "📅 عرض جدول الاجتماعات الكامل (الأربعاء + الأحد)",
         use_container_width=True,
         key="closed_front_schedule_btn",
     ):
@@ -360,7 +357,7 @@ if active_view == "home":
                 on_navigate=_navigate_to,
             ),
         )
-        with st.expander("🧭 خدمات أخرى (جدول 2027، بوتقة التعافي والتسجيل المسبق)", expanded=False):
+        with st.expander("🧭 خدمات أخرى (جدول الاجتماعات، بوتقة التعافي والتسجيل المسبق)", expanded=False):
             _render_quick_links_row(key_prefix="open")
     else:
         # Outside meeting hours: Smart Email Front Door
@@ -379,7 +376,7 @@ else:
     st.markdown("---")
     if active_view == "schedule":
         _render_isolated_tab(
-            f"جدول {getattr(portal_config, 'SCHEDULE_VIEW_TARGET_YEAR', 2027)}",
+            "جدول الاجتماعات",
             lambda: tab_schedule.render(portal_data.get_meetings_data(), time_state),
         )
     elif active_view == "wednesday":
