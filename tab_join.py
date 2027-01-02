@@ -177,21 +177,30 @@ def render(time_state, baghdad_tz, is_testing=False, show_self_delete=True, on_n
         _finish()
         return
 
-    # In test_mode, allow simulating any date from Schedule (e.g., CRUCIBLE, STEP_1, CANCELLED)
+    # In test_mode, allow simulating any date from Schedule (Sunday OR Wednesday)
     schedule_lookup_date = today_date_str
-    if is_testing and selected_meeting == "الأحد":
+    if is_testing and selected_meeting in ("الأحد", "الأربعاء"):
         try:
-            sched_rows = portal_data.get_sunday_schedule_records(target_id)
+            sched_rows = (
+                portal_data.get_sunday_schedule_records(target_id)
+                if selected_meeting == "الأحد"
+                else portal_data.get_wednesday_schedule_records(target_id)
+            )
             if sched_rows:
                 date_options = [today_date_str] + [r["Date"] for r in sched_rows if r["Date"] != today_date_str]
                 label_map = {today_date_str: f"{today_date_str} (تاريخ اليوم الفعلي)"}
                 for r in sched_rows:
                     label_map[r["Date"]] = f"{r['Date']} — {r['Session_Type']} ({r['Display_Title']})"
+                picker_key = (
+                    "test_sunday_schedule_date"
+                    if selected_meeting == "الأحد"
+                    else "test_wednesday_schedule_date"
+                )
                 schedule_lookup_date = st.selectbox(
-                    "🧪 محاكاة تاريخ من جدول الأحد (وضع الاختبار فقط):",
+                    f"🧪 محاكاة تاريخ من جدول {selected_meeting} (وضع الاختبار فقط):",
                     options=date_options,
                     format_func=lambda d: label_map.get(d, d),
-                    key="test_sunday_schedule_date",
+                    key=picker_key,
                 )
         except Exception:
             schedule_lookup_date = today_date_str
@@ -202,14 +211,14 @@ def render(time_state, baghdad_tz, is_testing=False, show_self_delete=True, on_n
     schedule_title = ""
     schedule_reading = ""
 
-    # Check Schedule for special Sunday sessions (CRUCIBLE / CANCELLED) or display today's topic
-    if selected_meeting == "الأحد":
+    # Check Schedule for special/cancelled sessions (Sunday AND Wednesday) or display today's topic
+    if selected_meeting in ("الأحد", "الأربعاء"):
         room_notice = None
         try:
             room_notice = portal_data.get_active_room_notice(meetings_data, selected_meeting, schedule_lookup_date)
         except Exception:
             st.warning(
-                "⚠️ تعذر التحقق من جدول جلسات الأحد مؤقتاً بسبب ضغط الاتصال. "
+                f"⚠️ تعذر التحقق من جدول جلسات {selected_meeting} مؤقتاً بسبب ضغط الاتصال. "
                 "يُرجى تحديث الصفحة للتأكد من نوع اجتماع الليلة، أو المتابعة أدناه."
             )
 
@@ -217,11 +226,16 @@ def render(time_state, baghdad_tz, is_testing=False, show_self_delete=True, on_n
             session_type = room_notice.get("session_type", "")
 
             if session_type == "CANCELLED":
-                st.info(room_notice.get("message", "اجتماع الأحد ملغى لهذا الأسبوع مع إعفاء تام من الغياب."))
+                st.info(
+                    room_notice.get(
+                        "message",
+                        f"اجتماع {selected_meeting} ملغى لهذا الأسبوع مع إعفاء تام من الغياب.",
+                    )
+                )
                 _finish()
                 return
 
-            if session_type == "CRUCIBLE":
+            if selected_meeting == "الأحد" and session_type == "CRUCIBLE":
                 st.warning(room_notice.get("message", "الليلة موعد «بوتقة التعافي» الشهرية المغلقة."))
 
                 if not room_notice.get("allow_parallel", True):
@@ -252,7 +266,11 @@ def render(time_state, baghdad_tz, is_testing=False, show_self_delete=True, on_n
                 )
         else:
             try:
-                sched_entry = portal_data.get_schedule_entry(target_id, schedule_lookup_date)
+                sched_entry = (
+                    portal_data.get_schedule_entry(target_id, schedule_lookup_date)
+                    if selected_meeting == "الأحد"
+                    else portal_data.get_wednesday_schedule_entry(target_id, schedule_lookup_date)
+                )
                 if sched_entry:
                     schedule_title = sched_entry.get("Display_Title", "")
                     schedule_reading = sched_entry.get("Reading_Details", "")
