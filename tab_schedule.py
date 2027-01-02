@@ -273,23 +273,48 @@ def _format_month_heading(ym_key):
     return f"📅 {ym_key}"
 
 
-def _filter_records(records, day_filter, scope_filter, month_filter, specials_only, search_query, today_iso):
-    """Apply member-selected filters cleanly to the combined schedule list."""
+def _resolve_current_year_str(time_state, today_iso):
+    """Determine the current Baghdad year string dynamically (never hardcoded)."""
+    now_dt = time_state.get("now") if isinstance(time_state, dict) else None
+    if now_dt is not None and hasattr(now_dt, "year"):
+        return str(now_dt.year)
+    if today_iso and len(today_iso) >= 4:
+        return today_iso[:4]
+    return ""
+
+
+def _filter_records(
+    records,
+    day_filter,
+    scope_filter,
+    selected_year,
+    month_filter,
+    specials_only,
+    search_query,
+    today_iso,
+):
+    """Apply member-selected filters cleanly across any available year(s)."""
     filtered = []
     q_norm = str(search_query or "").strip().lower()
 
     for rec in records:
+        date_val = str(rec.get("Date", "")).strip()
+
         if day_filter == "الأربعاء فقط" and rec.get("Meeting_Day") != "الأربعاء":
             continue
         if day_filter == "الأحد فقط" and rec.get("Meeting_Day") != "الأحد":
             continue
 
-        if scope_filter == "القادم فقط (من اليوم)" and today_iso:
-            if rec.get("Date", "") < today_iso:
+        if scope_filter == "القادم فقط (من اليوم)":
+            if today_iso and date_val < today_iso:
                 continue
+        else:
+            if selected_year and selected_year != "جميع السنوات":
+                if not date_val.startswith(f"{selected_year}-"):
+                    continue
 
         if month_filter != "جميع الأشهر":
-            if not rec.get("Date", "").startswith(month_filter):
+            if not date_val.startswith(month_filter):
                 continue
 
         if specials_only:
@@ -299,7 +324,7 @@ def _filter_records(records, day_filter, scope_filter, month_filter, specials_on
         if q_norm:
             haystack = " ".join(
                 [
-                    str(rec.get("Date", "")),
+                    date_val,
                     str(rec.get("Hijri_Date", "")),
                     str(rec.get("Holiday_Note", "")),
                     str(rec.get("Display_Title", "")),
@@ -316,19 +341,19 @@ def _filter_records(records, day_filter, scope_filter, month_filter, specials_on
 
 
 # ==========================================
-# 📅 MEMBER-FACING 2027 SCHEDULE VIEW (READ-ONLY)
+# 📅 MEMBER-FACING EVERGREEN SCHEDULE VIEW (READ-ONLY)
 # ==========================================
 def render(meetings_data, time_state):
     """
-    Render the strictly read-only, privacy-safe 2027 Full Meeting Schedule view
-    combining Wednesday Open and Sunday Closed schedules.
+    Render the strictly read-only, privacy-safe, evergreen Full Meeting Schedule view
+    combining Wednesday Open and Sunday Closed schedules across all available years.
     """
-    target_year = getattr(portal_config, "SCHEDULE_VIEW_TARGET_YEAR", 2027)
     today_iso = str(time_state.get("today_date_str", "")).strip()
+    current_year_str = _resolve_current_year_str(time_state, today_iso)
 
     _inject_schedule_css()
 
-    st.markdown(f"### 📅 جدول اجتماعات زمالة الخليج لعام {target_year}")
+    st.markdown("### 📅 جدول اجتماعات زمالة الخليج")
     st.caption(
         "عرض للقراءة فقط لمواعيد ومواضيع اجتماعي الأربعاء (المفتوح) والأحد (المغلق) بالتقويمين الميلادي والهجري — المواعيد المرجعية بتوقيت بغداد والرياض."
     )
@@ -340,8 +365,8 @@ def render(meetings_data, time_state):
     next_date_iso = str(upcoming_details.get("date_iso", "")).strip()
     next_day_name = str(upcoming_details.get("day_name", "")).strip()
 
-    # 2. Load unified 2027 schedule (Wednesday + Sunday) with isolated error handling
-    combined_res = portal_data.get_combined_schedule_records(meetings_data, year=target_year)
+    # 2. Load ALL available years dynamically from Google Sheets (zero hardcoded year)
+    combined_res = portal_data.get_combined_schedule_records(meetings_data, year=None)
     all_records = combined_res.get("records", [])
     warnings = combined_res.get("warnings", [])
 
@@ -349,10 +374,17 @@ def render(meetings_data, time_state):
         st.warning(f"⚠️ {warn}")
 
     if not all_records:
-        st.info(f"لا توجد بيانات متاحة حالياً في جدول عام {target_year}. يُرجى المحاولة لاحقاً.")
+        st.info("لا توجد بيانات متاحة حالياً في جدول الاجتماعات. يُرجى المحاولة لاحقاً.")
         return
 
-    # 3. Clean Member Filter Controls
+    available_years = sorted({r["Date"][:4] for r in all_records if len(r.get("Date", "")) >= 4})
+    default_year = (
+        current_year_str
+        if current_year_str in available_years
+        else (available_years[-1] if available_years else "")
+    )
+
+    # 3. Clean Member Filter Controls (evergreen across years)
     col_day, col_scope = st.columns([3, 2])
     with col_day:
         day_filter = st.radio(
@@ -364,12 +396,36 @@ def render(meetings_data, time_state):
     with col_scope:
         scope_filter = st.radio(
             "نطاق العرض:",
-            options=["القادم فقط (من اليوم)", f"كامل عام {target_year}"],
+            options=["القادم فقط (من اليوم)", "كامل السنة"],
             horizontal=True,
             key="sched_view_scope_filter",
         )
 
-    available_months = sorted({r["Date"][:7] for r in all_records if len(r.get("Date", "")) >= 7})
+    selected_year = default_year
+    if scope_filter == "كامل السنة" and available_years:
+        year_options = list(available_years)
+        if len(available_years) > 1:
+            year_options.append("جميع السنوات")
+        default_idx = year_options.index(default_year) if default_year in year_options else 0
+        selected_year = st.selectbox(
+            "اختر السنة:",
+            options=year_options,
+            index=default_idx,
+            key="sched_view_year_filter",
+        )
+
+    # Build month options dynamically from the records in the chosen scope/year
+    scoped_records = _filter_records(
+        all_records,
+        day_filter="الكل (الأربعاء + الأحد)",
+        scope_filter=scope_filter,
+        selected_year=selected_year,
+        month_filter="جميع الأشهر",
+        specials_only=False,
+        search_query="",
+        today_iso=today_iso,
+    )
+    available_months = sorted({r["Date"][:7] for r in scoped_records if len(r.get("Date", "")) >= 7})
     month_options = ["جميع الأشهر"] + available_months
 
     col_month, col_search, col_special = st.columns([2, 2, 2])
@@ -398,6 +454,7 @@ def render(meetings_data, time_state):
         all_records,
         day_filter=day_filter,
         scope_filter=scope_filter,
+        selected_year=selected_year,
         month_filter=month_filter,
         specials_only=specials_only,
         search_query=search_query,
