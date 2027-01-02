@@ -1,6 +1,7 @@
+from datetime import date, datetime, timedelta
 import html
+import math
 import re
-from datetime import timedelta
 
 import gspread
 import pandas as pd
@@ -11,6 +12,9 @@ import utils
 
 
 _SCHEDULE_TAB_NAME = "Schedule"
+_AUTO_TOPUP_THRESHOLD_WEEKS = 8
+_AUTO_TOPUP_WEEKS_TO_ADD = 52
+
 _KNOWN_SUNDAY_SCHEDULE_TYPES = {
     "STEP_1",
     "STEP_10",
@@ -22,9 +26,229 @@ _KNOWN_SUNDAY_SCHEDULE_TYPES = {
     "REGULAR",
 }
 
+# Exact approved 52-week fellowship cycle (13 STEP_1, 13 STEP_10, 11 CRUCIBLE, 10 LITERATURE, 4 BUSINESS, 1 GULF_DAY)
+_SUN_CYCLE_52_PATTERN = [
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "BUSINESS",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "BUSINESS",
+    "STEP_1", "STEP_10", "GULF_DAY",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "BUSINESS",
+    "STEP_10", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "LITERATURE", "CRUCIBLE",
+    "STEP_1", "STEP_10", "BUSINESS",
+]
+
+_SUN_DEFAULT_TITLES = {
+    "STEP_1": "اجتماع تطبيق الخطوة الأولى",
+    "STEP_10": "اجتماع تطبيق الخطوة العاشرة",
+    "LITERATURE": "اجتماع دراسة الأدبيات",
+    "CRUCIBLE": "اجتماع بوتقة التعافي",
+    "BUSINESS": "اجتماع العمل",
+    "GULF_DAY": "يوم الخليج",
+    "CANCELLED": "اجتماع ملغى",
+}
+
+_SUN_DEFAULT_READINGS = {
+    "STEP_1": "تُقرأ أسئلة جرد الشهوة الباطنة الـ 18 (تطبيق الخطوة الأولى)",
+    "STEP_10": "تُقرأ الخطوة العاشرة كاملة من الكتاب الكبير مع مشاركة حيّة حول العيوب الأربعة",
+    "LITERATURE": "قراءة متسلسلة من الكتاب المختار حالياً من قِبل المجموعة حتى إنهائه",
+    "CRUCIBLE": "جلسة خاصة بالتسجيل المسبق عبر Google Meet (ساعتان) — مع إتاحة قاعة للاجتماع الموازي وإعفاء الغياب",
+    "BUSINESS": "اجتماع العمل الربع سنوي لضمير المجموعة وتحديث الخدمة",
+    "GULF_DAY": "اجتماع غير تقليدي للاحتفال بتأسيس زمالة الخليج والتحول من اجتماع إلى مجموعة",
+    "CANCELLED": "الاجتماع ملغى لهذا الأسبوع مع إعفاء تام من الغياب",
+}
+
 
 # ==========================================
-# 🏷️ SUNDAY SESSION CLASSIFIER, SCHEDULE READER & CANCELLATION TEMPLATE
+# 🌙 PURE-PYTHON HIJRI CONVERTER (UMM AL-QURA)
+# ==========================================
+_HIJRI_MONTHS_AR = [
+    "محرم", "صفر", "ربيع الأول", "ربيع الثاني",
+    "جمادى الأولى", "جمادى الآخرة", "رجب", "شعبان",
+    "رمضان", "شوال", "ذو القعدة", "ذو الحجة",
+]
+_MAKKAH_LAT = math.radians(21.4225)
+_MAKKAH_LON = 39.8262
+
+
+def _new_moon_jde(k):
+    t = k / 1236.85
+    t2, t3, t4 = t * t, t * t * t, t ** 4
+    jde = (
+        2451550.09766
+        + 29.530588861 * k
+        + 0.00015437 * t2
+        - 0.000000150 * t3
+        + 0.00000000073 * t4
+    )
+    e = 1 - 0.002516 * t - 0.0000074 * t2
+    m = math.radians((2.5534 + 29.10535670 * k - 0.0000014 * t2 - 0.00000011 * t3) % 360)
+    mp = math.radians((201.5643 + 385.81693528 * k + 0.0107582 * t2 + 0.00001238 * t3 - 0.000000058 * t4) % 360)
+    f = math.radians((160.7108 + 390.67050284 * k - 0.0016118 * t2 - 0.00000227 * t3 + 0.000000011 * t4) % 360)
+    om = math.radians((124.7746 - 1.56375588 * k + 0.0020672 * t2 + 0.00000215 * t3) % 360)
+    corr = (
+        -0.40720 * math.sin(mp)
+        + 0.17241 * e * math.sin(m)
+        + 0.01608 * math.sin(2 * mp)
+        + 0.01039 * math.sin(2 * f)
+        + 0.00739 * e * math.sin(mp - m)
+        - 0.00514 * e * math.sin(mp + m)
+        + 0.00208 * e * e * math.sin(2 * m)
+        - 0.00111 * math.sin(mp - 2 * f)
+        - 0.00057 * math.sin(mp + 2 * f)
+        + 0.00056 * e * math.sin(2 * mp + m)
+        - 0.00042 * math.sin(3 * mp)
+        + 0.00042 * e * math.sin(m + 2 * f)
+        + 0.00038 * e * math.sin(m - 2 * f)
+        - 0.00024 * e * math.sin(2 * mp - m)
+        - 0.00017 * math.sin(om)
+        - 0.00007 * math.sin(mp + 2 * m)
+        + 0.00004 * math.sin(2 * mp - 2 * f)
+        + 0.00004 * math.sin(3 * m)
+        + 0.00003 * math.sin(mp + m - 2 * f)
+        + 0.00003 * math.sin(2 * mp + 2 * f)
+        - 0.00003 * math.sin(mp + m + 2 * f)
+        + 0.00003 * math.sin(mp - m + 2 * f)
+        - 0.00002 * math.sin(mp - m - 2 * f)
+        - 0.00002 * math.sin(3 * mp + m)
+        + 0.00002 * math.sin(4 * mp)
+    )
+    return jde + corr
+
+
+def _jd_from_utc(dt_obj):
+    y, m, d = dt_obj.year, dt_obj.month, dt_obj.day
+    day_frac = (dt_obj.hour + dt_obj.minute / 60.0 + dt_obj.second / 3600.0) / 24.0
+    if m <= 2:
+        y -= 1
+        m += 12
+    a = y // 100
+    b = 2 - a + a // 4
+    return int(365.25 * (y + 4716)) + int(30.6001 * (m + 1)) + d + day_frac + b - 1524.5
+
+
+def _alt_at_utc(dt_utc, is_moon=False):
+    jd = _jd_from_utc(dt_utc)
+    t = (jd - 2451545.0) / 36525.0
+    eps = math.radians(23.439291 - 0.0130042 * t)
+    if not is_moon:
+        l0 = (280.46646 + 36000.76983 * t) % 360
+        m = math.radians((357.52911 + 35999.05029 * t) % 360)
+        c = (1.914602 - 0.004817 * t) * math.sin(m) + 0.019993 * math.sin(2 * m) + 0.000289 * math.sin(3 * m)
+        lam = math.radians((l0 + c) % 360)
+        ra = math.degrees(math.atan2(math.cos(eps) * math.sin(lam), math.cos(lam))) % 360
+        dec = math.asin(math.sin(eps) * math.sin(lam))
+    else:
+        lp = (218.3164477 + 481267.88123421 * t) % 360
+        d_ang = math.radians((297.8501921 + 445267.1114034 * t) % 360)
+        m = math.radians((357.5291092 + 35999.0502909 * t) % 360)
+        mp = math.radians((134.9633964 + 477198.8675055 * t) % 360)
+        f = math.radians((93.2720950 + 483202.0175233 * t) % 360)
+        lon = lp + (
+            6.289 * math.sin(mp)
+            + 1.274 * math.sin(2 * d_ang - mp)
+            + 0.658 * math.sin(2 * d_ang)
+            + 0.214 * math.sin(2 * mp)
+            - 0.186 * math.sin(m)
+            - 0.114 * math.sin(2 * f)
+            + 0.059 * math.sin(2 * d_ang - 2 * mp)
+            + 0.057 * math.sin(2 * d_ang - m - mp)
+            + 0.053 * math.sin(2 * d_ang + mp)
+            + 0.046 * math.sin(2 * d_ang - m)
+            + 0.041 * math.sin(mp - m)
+            - 0.035 * math.sin(d_ang)
+            - 0.031 * math.sin(mp + m)
+        )
+        lat = (
+            5.128 * math.sin(f)
+            + 0.281 * math.sin(mp + f)
+            + 0.278 * math.sin(mp - f)
+            + 0.173 * math.sin(2 * d_ang - f)
+            + 0.055 * math.sin(2 * d_ang + f - mp)
+            + 0.046 * math.sin(2 * d_ang - f - mp)
+            + 0.033 * math.sin(2 * d_ang + f)
+        )
+        lam, beta = math.radians(lon % 360), math.radians(lat)
+        ra = math.degrees(
+            math.atan2(math.sin(lam) * math.cos(eps) - math.tan(beta) * math.sin(eps), math.cos(lam))
+        ) % 360
+        dec = math.asin(math.sin(beta) * math.cos(eps) + math.cos(beta) * math.sin(eps) * math.sin(lam))
+    gmst = (280.46061837 + 360.98564736629 * (jd - 2451545.0) + 0.000387933 * t * t) % 360
+    hour_angle = math.radians(((gmst + _MAKKAH_LON) % 360 - ra + 180) % 360 - 180)
+    return math.degrees(
+        math.asin(
+            math.sin(_MAKKAH_LAT) * math.sin(dec)
+            + math.cos(_MAKKAH_LAT) * math.cos(dec) * math.cos(hour_angle)
+        )
+    )
+
+
+def _makkah_sunset_utc(d_obj):
+    t0 = datetime(d_obj.year, d_obj.month, d_obj.day, 14, 0, 0)
+    t1 = datetime(d_obj.year, d_obj.month, d_obj.day, 17, 0, 0)
+    for _ in range(22):
+        tm = t0 + (t1 - t0) / 2
+        if _alt_at_utc(tm, is_moon=False) > -0.833:
+            t0 = tm
+        else:
+            t1 = tm
+    return t0
+
+
+def _greg_to_hijri_makkah(d_obj):
+    """Pure-Python astronomical Umm al-Qura Hijri date converter (zero external packages)."""
+    est_k = int((d_obj.year + (d_obj.month - 0.5) / 12.0 - 2000.0) * 12.3685)
+    starts = []
+    for k in range(est_k - 2, est_k + 2):
+        idx = k - 327
+        hy = 1448 + idx // 12
+        hm = idx % 12 + 1
+        nm_utc = datetime(2000, 1, 1, 12, 0, 0) + timedelta(
+            days=(_new_moon_jde(k) - 69.0 / 86400.0 - 2451545.0)
+        )
+        d_nm = nm_utc.date()
+        ss0 = _makkah_sunset_utc(d_nm)
+        first_day = (
+            d_nm + timedelta(days=1)
+            if (nm_utc < ss0 and _alt_at_utc(ss0, is_moon=True) > 0.13)
+            else d_nm + timedelta(days=2)
+        )
+        starts.append((first_day, hy, hm, _HIJRI_MONTHS_AR[hm - 1]))
+    chosen = starts[0]
+    for item in starts:
+        if d_obj >= item[0]:
+            chosen = item
+    fd, hy, hm, hname = chosen
+    return hy, hm, (d_obj - fd).days + 1, hname
+
+
+def _get_hijri_holiday_note(hm, hd):
+    """Return an Arabic holiday/Ramadan note for a Hijri (month, day), or ''."""
+    if hm == 9:
+        return "العشر الأواخر من رمضان (محتمل ليلة قدر)" if hd >= 21 else "شهر رمضان المبارك"
+    if hm == 10 and hd <= 3:
+        return "أيام عيد الفطر المبارك"
+    if hm == 12 and hd == 9:
+        return "يوم عرفة"
+    if hm == 12 and 10 <= hd <= 13:
+        return "أيام عيد الأضحى المبارك"
+    if hm == 1 and hd == 1:
+        return "رأس السنة الهجرية"
+    if hm == 1 and hd == 10:
+        return "يوم عاشوراء"
+    return ""
+
+
+# ==========================================
+# 🏷️ SUNDAY SESSION CLASSIFIER, SCHEDULE READER & AUTO-TOP-UP
 # ==========================================
 def _normalize_arabic(text):
     """Normalize Arabic letters and whitespace for reliable keyword matching."""
@@ -71,15 +295,25 @@ def _format_display_date(raw_date, fallback_str):
     return date_val
 
 
-def _row_matches_iso_date(raw_date_val, target_date_str):
-    """Return True if a sheet cell date value matches target_date_str ('YYYY-MM-DD')."""
+def _extract_iso_date(raw_date_val):
+    """Extract canonical 'YYYY-MM-DD' from a sheet cell date value (or '' if invalid)."""
     raw = str(raw_date_val or "").strip()
     if not raw:
-        return False
-    if raw[:10] == target_date_str:
-        return True
+        return ""
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        candidate = raw[:10]
+        try:
+            datetime.strptime(candidate, "%Y-%m-%d")
+            return candidate
+        except ValueError:
+            pass
     parsed_dt = utils.parse_baghdad_dt(raw)
-    return bool(parsed_dt and parsed_dt.strftime("%Y-%m-%d") == target_date_str)
+    return parsed_dt.strftime("%Y-%m-%d") if parsed_dt else ""
+
+
+def _row_matches_iso_date(raw_date_val, target_date_str):
+    """Return True if a sheet cell date value matches target_date_str ('YYYY-MM-DD')."""
+    return _extract_iso_date(raw_date_val) == target_date_str
 
 
 def _build_cancellation_notice_email(meeting_name, day_name, date_str, sched_entry):
@@ -298,6 +532,104 @@ def _lookup_sunday_schedule_entry(target_db, target_date_str, policy, allow_lega
     }
 
 
+def _auto_top_up_sunday_schedule(target_db, meeting_name, baghdad_ctx):
+    """
+    Evergreen maintenance guard: if Sunday's 'Schedule' tab has fewer than 8 upcoming
+    Sundays remaining, automatically append the next 52-week fellowship cycle with
+    Umm al-Qura Hijri dates & Ramadan/Eid holiday notes, and email admins.
+    """
+    today_str = baghdad_ctx["today_str"]
+    try:
+        ws = utils.safe_execute(
+            lambda: target_db.worksheet(_SCHEDULE_TAB_NAME),
+            label="Sunday auto-top-up open Schedule",
+        )
+        values = utils.safe_execute(
+            lambda: ws.get_all_values(),
+            label="Sunday auto-top-up read Schedule",
+        )
+    except gspread.exceptions.WorksheetNotFound:
+        return  # Only auto-top-up once the flat Schedule tab is active
+
+    if not values or len(values) < 2:
+        return
+
+    headers = [str(h).strip() for h in values[0]]
+    idx_map = {h: i for i, h in enumerate(headers)}
+    if "Date" not in idx_map:
+        return
+
+    d_idx = idx_map["Date"]
+    existing_dates_list = []
+    for row_vals in values[1:]:
+        iso_d = _extract_iso_date(row_vals[d_idx] if d_idx < len(row_vals) else "")
+        if iso_d:
+            existing_dates_list.append(iso_d)
+
+    if not existing_dates_list:
+        return
+
+    existing_dates_list.sort()
+    upcoming_count = sum(1 for d in existing_dates_list if d >= today_str)
+    if upcoming_count >= _AUTO_TOPUP_THRESHOLD_WEEKS:
+        return
+
+    existing_dates_set = set(existing_dates_list)
+    latest_d = datetime.strptime(existing_dates_list[-1], "%Y-%m-%d").date()
+    start_sunday = latest_d + timedelta(days=7)
+    if start_sunday.weekday() != 6:
+        start_sunday = start_sunday + timedelta(days=(6 - start_sunday.weekday()) % 7)
+
+    business_names = ["اجتماع العمل الأول", "اجتماع العمل الثاني", "اجتماع العمل الثالث", "اجتماع العمل الرابع"]
+    business_idx = 0
+    new_rows = []
+
+    for i in range(_AUTO_TOPUP_WEEKS_TO_ADD):
+        d_obj = start_sunday + timedelta(days=7 * i)
+        iso_d = d_obj.strftime("%Y-%m-%d")
+        if iso_d in existing_dates_set:
+            continue
+
+        hy, hm, hd, hname = _greg_to_hijri_makkah(d_obj)
+        hijri_str = f"{hd} {hname} {hy}"
+        holiday_note = _get_hijri_holiday_note(hm, hd)
+        stype = _SUN_CYCLE_52_PATTERN[i % len(_SUN_CYCLE_52_PATTERN)]
+
+        if stype == "BUSINESS":
+            title = business_names[business_idx % len(business_names)]
+            business_idx += 1
+        else:
+            title = _SUN_DEFAULT_TITLES[stype]
+
+        reading = _SUN_DEFAULT_READINGS[stype]
+        duration = "ساعتان (120 دقيقة)" if stype == "CRUCIBLE" else "المدة الاعتيادية"
+        quarter = f"Q{((i % 52) // 13) + 1}"
+
+        new_rows.append([iso_d, hijri_str, holiday_note, stype, title, reading, duration, quarter])
+
+    if not new_rows:
+        return
+
+    utils.safe_execute(
+        lambda: ws.append_rows(new_rows, value_input_option="RAW"),
+        label="Sunday auto-top-up append 52 weeks",
+    )
+
+    start_iso, end_iso = new_rows[0][0], new_rows[-1][0]
+    admin_subject = f"🗓️ تمديد تلقائي لجدول {meeting_name} ({start_iso} → {end_iso})"
+    admin_body = (
+        f"مرحباً فريق الإدارة،\n\n"
+        f"نظراً لبقاء أقل من ({_AUTO_TOPUP_THRESHOLD_WEEKS}) أسابيع قادمة في جدول {meeting_name}، "
+        f"قام النظام تلقائياً بتوليد وإضافة ({len(new_rows)}) أحداً جديداً في نهاية تبويب {_SCHEDULE_TAB_NAME}:\n"
+        f"• من: {start_iso}\n"
+        f"• إلى: {end_iso}\n"
+        f"• وفق الدورة السنوية المعتمدة (52 أسبوعاً — Q1 إلى Q4) مع التواريخ الهجرية وملاحظات رمضان والأعياد.\n\n"
+        f"يمكنكم مراجعة الجدول أو تعديل أي أسبوع/عطلة أو تبديل موعد بوتقة التعافي من لوحة المشرفين في البوابة.\n"
+    )
+    utils.send_email(admin_subject, admin_body, config.ADMIN_EMAILS)
+    print(f"🗓️ Auto-topped up Sunday Schedule with {len(new_rows)} weeks ({start_iso} -> {end_iso}).")
+
+
 def _read_table_header_safe(ws, label, preserve_row_positions=False):
     """
     Read a worksheet using get_all_values() into a DataFrame while tracking each column's
@@ -341,10 +673,10 @@ def _read_table_header_safe(ws, label, preserve_row_positions=False):
 
 
 # ==========================================
-# 🛠️ SUNDAY MAINTENANCE (120-DAY LOGS + 90-DAY INACTIVE MEMBERS)
+# 🛠️ SUNDAY MAINTENANCE (120-DAY LOGS + 90-DAY INACTIVE MEMBERS + AUTO SCHEDULE TOP-UP)
 # ==========================================
 def run_maintenance(client, meeting_info, baghdad_ctx):
-    """Clean >120-day attendance logs and delete Sunday members inactive for >90 days at max absences."""
+    """Clean >120-day logs, delete >90-day inactive max-absence members, and auto-extend Schedule if <8 weeks remain."""
     target_id = str(meeting_info.get("Target Sheet ID", "")).strip()
     if not target_id:
         return
@@ -367,6 +699,9 @@ def run_maintenance(client, meeting_info, baghdad_ctx):
             )
         except gspread.exceptions.WorksheetNotFound:
             return
+
+        # Auto-extend Sunday Schedule when <8 upcoming weeks remain (independent of 90d cleanup)
+        _auto_top_up_sunday_schedule(target_db, meeting_name, baghdad_ctx)
 
         # Clean >120-day attendance logs and obtain Baghdad-aware last_seen map
         last_seen = utils.cleanup_old_attendance_logs(target_db, now_baghdad)
