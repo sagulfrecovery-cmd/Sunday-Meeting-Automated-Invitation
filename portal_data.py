@@ -75,6 +75,11 @@ def _update_range_compat(ws, range_a1, values_2d, value_input_option="RAW"):
     )
 
 
+def _is_valid_http_url(url):
+    low = str(url or "").strip().lower()
+    return low.startswith("https://") or low.startswith("http://")
+
+
 def is_valid_email_format(email_str):
     """Lightweight client-side email syntax validation to block junk before any Sheets API call."""
     em = str(email_str or "").strip()
@@ -1009,9 +1014,11 @@ def get_upcoming_and_previous_crucible(schedule_records, today_date_str):
 def load_crucible_config(target_sheet_id):
     """
     Read key-value pairs from Crucible_Config merged over portal_config.CRUCIBLE_DEFAULTS.
+    Supports optional per-date PARALLEL_LINK_OVERRIDE alongside OVERRIDE_FOR_DATE.
     Returns defaults ONLY if tab is missing; transient API errors propagate so they are never cached.
     """
     cfg = dict(portal_config.CRUCIBLE_DEFAULTS)
+    cfg.setdefault("PARALLEL_LINK_OVERRIDE", "")
     client = get_google_client()
     target_db = safe_execute(lambda: client.open_by_key(str(target_sheet_id).strip()))
     try:
@@ -1050,6 +1057,7 @@ def load_crucible_config(target_sheet_id):
                 "OVERRIDE_FOR_DATE",
                 "MEET_LINK_1_OVERRIDE",
                 "MEET_LINK_2_OVERRIDE",
+                "PARALLEL_LINK_OVERRIDE",
                 "CRUCIBLE_GUIDE_URL",
             ):
                 cfg[key] = cleaned
@@ -2331,6 +2339,29 @@ def evaluate_sunday_eligibility(email_to_check, baghdad_tz):
 # ==========================================
 # 🔌 SPECIAL SESSION / PARALLEL ROOM / CANCELLATION NOTICE
 # ==========================================
+def resolve_crucible_parallel_link(crucible_cfg, sun_info, target_date_str):
+    """
+    Resolve today's dedicated parallel room URL for a Sunday CRUCIBLE night:
+      1) Per-date PARALLEL_LINK_OVERRIDE from Crucible_Config (if valid URL and
+         OVERRIDE_FOR_DATE is empty or matches target_date_str).
+      2) Master Sheet's Parallel Meeting Link fallback.
+    Returns (url: str, source_label: str).
+    """
+    norm_target = normalize_iso_date(target_date_str)
+    override_date = normalize_iso_date((crucible_cfg or {}).get("OVERRIDE_FOR_DATE", ""))
+    override_url = str((crucible_cfg or {}).get("PARALLEL_LINK_OVERRIDE", "")).strip()
+
+    if _is_valid_http_url(override_url) and (not override_date or override_date == norm_target):
+        return override_url, "Crucible_Config Override"
+
+    links = resolve_meeting_links(sun_info)
+    master_parallel = str(links.get("parallel_link", "")).strip()
+    if _is_valid_http_url(master_parallel):
+        return master_parallel, "Master Sheet"
+
+    return "", "MISSING"
+
+
 def get_active_room_notice(meetings_data, selected_meeting, today_date_str):
     """
     Return a structured notice dict when:
@@ -2414,17 +2445,31 @@ def get_active_room_notice(meetings_data, selected_meeting, today_date_str):
 
     if session_type == "CRUCIBLE":
         crucible_cfg = load_crucible_config(sun_sheet_id)
-        links = resolve_meeting_links(sun_info)
         parallel_enabled = bool(crucible_cfg.get("PARALLEL_ZOOM_ENABLED", True))
+        resolved_parallel, link_source = resolve_crucible_parallel_link(
+            crucible_cfg, sun_info, today_date_str
+        )
+        if parallel_enabled:
+            crucible_msg = (
+                "🔥 **اجتماع الأحد الاعتيادي ملغى الليلة** نظراً لانعقاد الجلسة الشهرية المغلقة لـ **«بوتقة التعافي»** "
+                "(للمسجّلين مسبقاً عبر روابط Google Meet المرسلة بالبريد الإلكتروني).\n\n"
+                "🤝 **البوابة مفتوحة لبقية الأعضاء:** يمكنكم الدخول أدناه إلى **قاعة Zoom المخصّصة لهذا اليوم (الاجتماع الموازي)**.\n\n"
+                "✅ **إعفاء تام من الغياب:** جميع أعضاء اجتماع الأحد معفيّون تلقائياً من احتساب الغياب لهذه الليلة (سواء حضروا القاعة الموازية أم لا)."
+            )
+        else:
+            crucible_msg = (
+                "🔥 **اجتماع الأحد الاعتيادي ملغى الليلة** نظراً لانعقاد الجلسة الشهرية المغلقة لـ **«بوتقة التعافي»** "
+                "(للمسجّلين مسبقاً عبر روابط Google Meet المرسلة بالبريد الإلكتروني).\n\n"
+                "🔒 **قاعة البوابة مغلقة الليلة** (لا تتوفر قاعة موازية هذا الشهر).\n\n"
+                "✅ **إعفاء تام من الغياب:** جميع أعضاء اجتماع الأحد معفيّون تلقائياً من احتساب الغياب لهذه الليلة."
+            )
         return {
             "session_type": "CRUCIBLE",
             "display_title": entry.get("Display_Title") or "اجتماع بوتقة التعافي",
             "allow_parallel": parallel_enabled,
-            "parallel_link": links["parallel_link"] if parallel_enabled else "",
-            "message": (
-                "🔥 **الليلة موعد «بوتقة التعافي» الشهرية المغلقة (للمسجّلين مسبقاً عبر رابط الإيميل).**\n\n"
-                "✅ **إعفاء تام من الغياب:** جميع أعضاء اجتماع الأحد معفيّون تلقائياً من احتساب الغياب هذا الأسبوع."
-            ),
+            "parallel_link": resolved_parallel if parallel_enabled else "",
+            "link_source": link_source,
+            "message": crucible_msg,
         }
 
     return None
