@@ -9,6 +9,7 @@ import portal_ui
 import tab_admin
 import tab_crucible
 import tab_join
+import tab_schedule
 import tab_sunday
 import tab_wednesday
 
@@ -47,7 +48,7 @@ st.markdown(
 # ==========================================
 # 🧰 SAFE HELPERS & SINGLE-SCREEN ROUTER
 # ==========================================
-_VALID_VIEWS = ("home", "wednesday", "sunday", "crucible")
+_VALID_VIEWS = ("home", "schedule", "wednesday", "sunday", "crucible")
 _VIEW_EMAIL_KEYS = {
     "wednesday": "reg_wed_input",
     "sunday": "reg_sun_input",
@@ -89,6 +90,24 @@ def _apply_pending_prefill():
     if pending and isinstance(pending, (tuple, list)) and len(pending) == 2:
         widget_key, email_val = pending
         st.session_state[widget_key] = email_val
+
+
+def _safe_get_meetings_data():
+    """Fetch cached Master Sheet data gracefully so transient errors never block the Front Door."""
+    try:
+        return portal_data.get_meetings_data()
+    except Exception:
+        return None
+
+
+def _render_upcoming_meeting_banner(time_state):
+    """Render the compact upcoming meeting topic/date/time card without ever crashing the Front Door."""
+    try:
+        meetings_df = _safe_get_meetings_data()
+        upcoming_details = portal_data.get_upcoming_meeting_details(meetings_df, time_state)
+        portal_ui.render_upcoming_meeting_card(upcoming_details)
+    except Exception:
+        pass
 
 
 def _lookup_member_status(email_str, today_date_str):
@@ -143,16 +162,24 @@ def _lookup_member_status(email_str, today_date_str):
 
 
 def _render_quick_links_row(key_prefix="home"):
-    """Render clean slate quick-jump buttons for experienced members."""
+    """Render clean slate quick-jump buttons in a responsive 2x2 grid for members."""
+    target_year = getattr(portal_config, "SCHEDULE_VIEW_TARGET_YEAR", 2027)
+
     st.markdown("<div class='neutral-row-marker'></div>", unsafe_allow_html=True)
-    col1, col2, col3 = st.columns(3)
-    with col1:
+    row1_c1, row1_c2 = st.columns(2)
+    with row1_c1:
+        if st.button(f"📅 جدول {target_year}", use_container_width=True, key=f"{key_prefix}_quick_schedule"):
+            _navigate_to("schedule")
+    with row1_c2:
         if st.button("🔥 بوتقة التعافي", use_container_width=True, key=f"{key_prefix}_quick_crucible"):
             _navigate_to("crucible")
-    with col2:
+
+    st.markdown("<div class='neutral-row-marker'></div>", unsafe_allow_html=True)
+    row2_c1, row2_c2 = st.columns(2)
+    with row2_c1:
         if st.button("📝 تسجيل الأربعاء", use_container_width=True, key=f"{key_prefix}_quick_wed"):
             _navigate_to("wednesday")
-    with col3:
+    with row2_c2:
         if st.button("🔒 تسجيل الأحد", use_container_width=True, key=f"{key_prefix}_quick_sun"):
             _navigate_to("sunday")
 
@@ -161,10 +188,19 @@ def _render_closed_smart_front_door(time_state):
     """Render the One Front Door smart email router when the meeting gate is closed."""
     today_date_str = time_state["today_date_str"]
     next_day = time_state["next_meeting_day_name"]
+    target_year = getattr(portal_config, "SCHEDULE_VIEW_TARGET_YEAR", 2027)
 
     st.info(
         f"🕒 **قاعة الاجتماع مغلقة حالياً.** يُفتح الدخول المباشر تلقائياً قبل موعد اجتماع **{next_day}** القادم كما هو موضح في العدّاد بالأعلى."
     )
+
+    st.markdown("<div class='neutral-btn-marker'></div>", unsafe_allow_html=True)
+    if st.button(
+        f"📅 عرض جدول اجتماعات {target_year} الكامل (الأربعاء + الأحد)",
+        use_container_width=True,
+        key="closed_front_schedule_btn",
+    ):
+        _navigate_to("schedule")
 
     st.markdown("#### 🧭 ابدأ من هنا — أدخل بريدك الإلكتروني للمتابعة")
     st.caption("سيتعرّف النظام على تسجيلك تلقائياً ويوجهك مباشرة إلى الخطوة المناسبة (التسجيل، الترقية للأحد، أو بوتقة التعافي).")
@@ -296,6 +332,10 @@ portal_ui.render_compact_hero_card(
     time_state["gate_status"],
 )
 
+# Prominent Upcoming Meeting Topic, Date & Time Card on the Front Door
+if active_view == "home":
+    _render_upcoming_meeting_banner(time_state)
+
 with st.expander("🌍 التوقيت الحالي ومواعيد الاجتماعات حسب المدينة", expanded=False):
     portal_ui.render_world_clocks_selector(
         time_state["sun_open_dt"],
@@ -320,7 +360,7 @@ if active_view == "home":
                 on_navigate=_navigate_to,
             ),
         )
-        with st.expander("🧭 خدمات أخرى (بوتقة التعافي والتسجيل المسبق)", expanded=False):
+        with st.expander("🧭 خدمات أخرى (جدول 2027، بوتقة التعافي والتسجيل المسبق)", expanded=False):
             _render_quick_links_row(key_prefix="open")
     else:
         # Outside meeting hours: Smart Email Front Door
@@ -337,7 +377,12 @@ else:
         _navigate_to("home")
 
     st.markdown("---")
-    if active_view == "wednesday":
+    if active_view == "schedule":
+        _render_isolated_tab(
+            f"جدول {getattr(portal_config, 'SCHEDULE_VIEW_TARGET_YEAR', 2027)}",
+            lambda: tab_schedule.render(portal_data.get_meetings_data(), time_state),
+        )
+    elif active_view == "wednesday":
         _render_isolated_tab("التسجيل للأربعاء (المفتوح)", lambda: tab_wednesday.render(time_state, baghdad_tz))
     elif active_view == "sunday":
         _render_isolated_tab("التسجيل للأحد (المغلق)", lambda: tab_sunday.render(time_state, baghdad_tz))
