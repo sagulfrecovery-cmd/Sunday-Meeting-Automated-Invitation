@@ -37,6 +37,13 @@ def _format_week_option(row):
     return f"{row['Date']} ({row.get('Hijri_Date', '')}) — [{row['Session_Type']}] {row.get('Display_Title', '')}{note}"
 
 
+def _format_wednesday_week_option(row):
+    note = f" 🌙 {row['Holiday_Note']}" if row.get("Holiday_Note") else ""
+    reading = str(row.get("Reading_Details", "")).strip()
+    short_read = f" — {reading[:45]}{'…' if len(reading) > 45 else ''}" if reading else ""
+    return f"{row['Date']} ({row.get('Hijri_Date', '')}) — {row.get('Display_Title', '')}{short_read}{note}"
+
+
 def _render_admin_login():
     """Render password gate for Admin Panel. Refuses login if secret is not configured."""
     expected_pw = _get_configured_admin_password()
@@ -56,7 +63,7 @@ def _render_admin_login():
         st.error("⛔ تم إيقاف محاولات الدخول مؤقتاً لهذه الجلسة بسبب تكرار كلمة المرور الخاطئة. أعد تحميل الصفحة للمحاولة مجدداً.")
         return False
 
-    st.info("🔐 هذه اللوحة مخصصة للسكرتارية والمشرفين لإدارة جدول الأحد، حجوزات البوتقة، وإعدادات المقاعد.")
+    st.info("🔐 هذه اللوحة مخصصة للسكرتارية والمشرفين لإدارة جدولي الأحد والأربعاء، حجوزات البوتقة، وإعدادات المقاعد.")
     entered_pw = st.text_input(
         "كلمة مرور المشرف:",
         type="password",
@@ -303,7 +310,310 @@ def _render_schedule_manager(sun_sheet_id, today_date_str):
 
 
 # ==========================================
-# 🔥 SECTION 2: CRUCIBLE ROSTER & OVERRIDES
+# 📖 SECTION 2: WEDNESDAY SCHEDULE MANAGER
+# ==========================================
+def _render_wednesday_schedule_manager(wed_sheet_id, today_date_str):
+    st.markdown("#### 📅 إدارة جدول اجتماعات الأربعاء (`Schedule`)")
+    st.caption(
+        "يقرأ ويُعدّل مباشرة من تبويب `Schedule` في شيت الأربعاء (وينعكس تلقائياً على تبويب `Meetings` الخاص بدعوات الإيميل)."
+    )
+
+    try:
+        wed_records = portal_data.get_wednesday_schedule_records(wed_sheet_id)
+    except Exception as exc:
+        st.error(f"⚠️ تعذر قراءة جدول الأربعاء: {exc}")
+        return
+
+    if not wed_records:
+        st.warning("تبويب `Schedule` في شيت الأربعاء فارغ أو غير موجود حالياً. يمكنك توليد جدول 52 أسبوعاً أدناه.")
+    else:
+        wed_filter = st.radio(
+            "عرض جدول الأربعاء:",
+            options=[
+                "الأسابيع القادمة",
+                "ورش الخطوات فقط",
+                "الكتاب الأبيض فقط",
+                "الكتاب الكبير فقط",
+                "رمضان والأعياد فقط",
+                "كامل الجدول",
+            ],
+            horizontal=True,
+            key="admin_wed_sched_filter",
+        )
+
+        if wed_filter == "الأسابيع القادمة":
+            filtered = [r for r in wed_records if r["Date"] >= today_date_str]
+        elif wed_filter == "ورش الخطوات فقط":
+            filtered = [r for r in wed_records if r["Session_Type"] == portal_config.WEDNESDAY_TYPE_WORKSHOP]
+        elif wed_filter == "الكتاب الأبيض فقط":
+            filtered = [r for r in wed_records if r["Session_Type"] == portal_config.WEDNESDAY_TYPE_WHITE_BOOK]
+        elif wed_filter == "الكتاب الكبير فقط":
+            filtered = [r for r in wed_records if r["Session_Type"] == portal_config.WEDNESDAY_TYPE_BIG_BOOK]
+        elif wed_filter == "رمضان والأعياد فقط":
+            filtered = [r for r in wed_records if r.get("Holiday_Note")]
+        else:
+            filtered = wed_records
+
+        if filtered:
+            df_wed = pd.DataFrame(filtered)[
+                [
+                    "Date",
+                    "Hijri_Date",
+                    "Holiday_Note",
+                    "Session_Type",
+                    "Display_Title",
+                    "Reading_Details",
+                    "Duration",
+                    "Reading_Counter",
+                ]
+            ].rename(
+                columns={
+                    "Date": "التاريخ",
+                    "Hijri_Date": "الهجري",
+                    "Holiday_Note": "مناسبة/عطلة",
+                    "Session_Type": "النوع",
+                    "Display_Title": "العنوان",
+                    "Reading_Details": "القراءة / الموضوع",
+                    "Duration": "المدة",
+                    "Reading_Counter": "العداد",
+                }
+            )
+            st.dataframe(df_wed, use_container_width=True, hide_index=True)
+        else:
+            st.info("لا توجد صفوف مطابقة لهذا الفلتر.")
+
+        # --- Sub-action A: Edit Single Wednesday ---
+        st.markdown("---")
+        with st.expander("✏️ تعديل أربعاء محدد (النوع، العنوان، القراءة، المدة، ملاحظة العطلة)", expanded=False):
+            upcoming_first = [r for r in wed_records if r["Date"] >= today_date_str] + [
+                r for r in wed_records if r["Date"] < today_date_str
+            ]
+            by_date = {r["Date"]: r for r in upcoming_first}
+            edit_date = st.selectbox(
+                "اختر يوم الأربعاء المراد تعديله:",
+                options=[r["Date"] for r in upcoming_first],
+                format_func=lambda d: _format_wednesday_week_option(by_date[d]),
+                key="admin_wed_edit_select",
+            )
+            row = by_date[edit_date]
+
+            current_type = row["Session_Type"]
+            type_options = list(portal_config.WEDNESDAY_SESSION_TYPES)
+            if current_type not in type_options:
+                type_options.append(current_type)
+
+            new_type = st.selectbox(
+                "نوع الجلسة (`Session_Type`):",
+                options=type_options,
+                index=type_options.index(current_type),
+                format_func=lambda t: portal_config.WEDNESDAY_SESSION_LABELS.get(t, t),
+                key=f"adm_wed_edit_type_{edit_date}",
+            )
+
+            use_defaults = st.checkbox(
+                "تعبئة العنوان والقراءة والمدة الافتراضية تلقائياً حسب النوع الجديد",
+                value=False,
+                key=f"adm_wed_edit_defaults_{edit_date}",
+            )
+
+            default_title = (
+                portal_config.WEDNESDAY_DEFAULT_TITLES.get(new_type, row["Display_Title"])
+                if use_defaults
+                else row["Display_Title"]
+            )
+            default_reading = (
+                portal_config.WEDNESDAY_DEFAULT_READINGS.get(new_type, row["Reading_Details"])
+                if use_defaults
+                else row["Reading_Details"]
+            )
+            default_duration = (
+                portal_config.WEDNESDAY_DEFAULT_DURATIONS.get(
+                    new_type, portal_config.WEDNESDAY_REGULAR_DURATION
+                )
+                if use_defaults
+                else (row["Duration"] or portal_config.WEDNESDAY_REGULAR_DURATION)
+            )
+
+            val_scope = f"{edit_date}_{new_type if use_defaults else 'custom'}"
+            new_title = st.text_input(
+                "العنوان الظاهر للأعضاء (`Display_Title`):",
+                value=default_title,
+                key=f"adm_wed_title_{val_scope}",
+            ).strip()
+            new_reading = st.text_area(
+                "تفاصيل القراءة / الفصل (`Reading_Details`):",
+                value=default_reading,
+                key=f"adm_wed_read_{val_scope}",
+            ).strip()
+            new_duration = st.text_input(
+                "المدة (`Duration`):",
+                value=default_duration,
+                key=f"adm_wed_dur_{val_scope}",
+            ).strip()
+            new_holiday = st.text_input(
+                "ملاحظة رمضان / عيد / مناسبة (`Holiday_Note` — اختياري):",
+                value=row.get("Holiday_Note", ""),
+                key=f"adm_wed_hol_{edit_date}",
+            ).strip()
+
+            if st.button(
+                "💾 حفظ تعديل هذا الأربعاء",
+                type="primary",
+                use_container_width=True,
+                key=f"adm_wed_save_week_{edit_date}",
+            ):
+                if not new_title:
+                    st.warning("يرجى كتابة عنوان الجلسة.")
+                else:
+                    with st.spinner("جاري تحديث جدول الأربعاء في Google Sheets..."):
+                        try:
+                            portal_data.update_wednesday_schedule_row_by_date(
+                                wed_sheet_id,
+                                edit_date,
+                                new_type,
+                                new_title,
+                                new_reading,
+                                new_duration or portal_config.WEDNESDAY_REGULAR_DURATION,
+                                holiday_note=new_holiday,
+                            )
+                            st.session_state["admin_flash_success"] = (
+                                f"✅ تم تحديث أربعاء `{edit_date}` بنجاح."
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"⚠️ فشل التحديث: {exc}")
+
+        # --- Sub-action B: Swap Two Wednesdays ---
+        with st.expander("🔀 تبديل أربعاءين (Swap) مع تثبيت التواريخ الميلادية والهجرية", expanded=False):
+            st.caption(
+                "يبدّل هذا الخيار نوع الجلسة وعنوانها وقراءتها ومدتها بين يومَي أربعاء مع إبقاء التواريخ الميلادية والهجرية وملاحظات الأعياد والعداد ثابتة."
+            )
+            swap_list = [r for r in wed_records if r["Date"] >= today_date_str]
+            if len(swap_list) < 2:
+                st.info("يلزم وجود أربعاءين قادمين على الأقل لإجراء التبديل.")
+            else:
+                swap_map = {r["Date"]: r for r in swap_list}
+                swap_dates = [r["Date"] for r in swap_list]
+                col_a, col_b = st.columns(2)
+                with col_a:
+                    date_a = st.selectbox(
+                        "الأربعاء الأول:",
+                        options=swap_dates,
+                        index=0,
+                        format_func=lambda d: _format_wednesday_week_option(swap_map[d]),
+                        key="admin_wed_swap_date_a",
+                    )
+                with col_b:
+                    date_b = st.selectbox(
+                        "الأربعاء الثاني:",
+                        options=swap_dates,
+                        index=1,
+                        format_func=lambda d: _format_wednesday_week_option(swap_map[d]),
+                        key="admin_wed_swap_date_b",
+                    )
+
+                if date_a == date_b:
+                    st.warning("اختر تاريخين مختلفين لتنفيذ التبديل.")
+                else:
+                    ra, rb = swap_map[date_a], swap_map[date_b]
+                    st.info(
+                        f"**معاينة التبديل:**\n"
+                        f"* `{date_a}` سيصبح: **{rb['Display_Title']}** — {rb['Reading_Details'] or 'بدون تفاصيل'}\n"
+                        f"* `{date_b}` سيصبح: **{ra['Display_Title']}** — {ra['Reading_Details'] or 'بدون تفاصيل'}"
+                    )
+                    confirm_wed_swap = st.checkbox(
+                        "أؤكد تنفيذ تبديل هذين الأسبوعين في جدول الأربعاء.",
+                        key=f"adm_wed_confirm_swap_{date_a}_{date_b}",
+                    )
+                    if st.button(
+                        "🔀 تنفيذ التبديل الآن",
+                        type="primary",
+                        use_container_width=True,
+                        key="admin_wed_swap_btn",
+                    ):
+                        if not confirm_wed_swap:
+                            st.warning("يرجى تفعيل مربع التأكيد أولاً.")
+                        else:
+                            with st.spinner("جاري تبديل الأسبوعين في جدول الأربعاء..."):
+                                try:
+                                    portal_data.swap_wednesday_schedule_weeks_by_dates(
+                                        wed_sheet_id, date_a, date_b
+                                    )
+                                    st.session_state["admin_flash_success"] = (
+                                        f"✅ تم تبديل أربعاء `{date_a}` مع `{date_b}` بنجاح."
+                                    )
+                                    st.rerun()
+                                except Exception as exc:
+                                    st.error(f"⚠️ فشل التبديل: {exc}")
+
+    # --- Sub-action C: Generate Next 52 Wednesdays ---
+    with st.expander("➕ توليد الـ 52 أربعاءً القادمة تلقائياً (باستمرار الدورة + التاريخ الهجري)", expanded=False):
+        cont = portal_data.infer_wednesday_continuation_state(wed_records)
+        wb_cycle = portal_config.WEDNESDAY_WHITE_BOOK_CYCLE
+        bb_cycle = portal_config.WEDNESDAY_BIG_BOOK_CYCLE
+        next_wb_title = wb_cycle[cont["next_wb_idx"] % len(wb_cycle)]
+        next_bb_title = bb_cycle[cont["next_bb_idx"] % len(bb_cycle)]
+
+        if wed_records:
+            st.markdown(
+                f"* آخر تاريخ مسجّل حالياً في `Schedule`: **`{cont['last_date']}`** (العداد: `{cont['last_counter']}`)\n"
+                f"* سيبدأ التوليد من: **`{cont['next_wednesday_date'].strftime('%Y-%m-%d')}`**\n"
+                f"* الفصل التالي في **الكتاب الأبيض**: `{cont['next_wb_idx'] + 1}/{len(wb_cycle)}` — *{next_wb_title}*\n"
+                f"* الفصل التالي في **الكتاب الكبير**: `{cont['next_bb_idx'] + 1}/{len(bb_cycle)}` — *{next_bb_title}*"
+            )
+        else:
+            st.write("لا توجد صفوف حالياً؛ سيبدأ التوليد من أول أربعاء `2027-01-06`.")
+
+        wed_weeks_to_add = st.number_input(
+            "عدد أسابيع الأربعاء المراد إضافتها:",
+            min_value=4,
+            max_value=104,
+            value=52,
+            step=4,
+            key="admin_wed_gen_weeks_num",
+        )
+        reset_book_cycles = st.checkbox(
+            "إعادة ضبط فصول الكتابين من الفصل #1 (اتركه غير مفعّل للاستمرار المتسلسل الطبيعي)",
+            value=False,
+            key="admin_wed_reset_cycles_chk",
+        )
+        confirm_wed_gen = st.checkbox(
+            "أؤكد إضافة الصفوف الجديدة في نهاية تبويب Schedule للأربعاء دون المساس بالأرشيف السابق.",
+            key="admin_wed_confirm_gen_chk",
+        )
+        if st.button(
+            "🗓️ توليد وإضافة أسابيع الأربعاء الجديدة",
+            type="primary",
+            use_container_width=True,
+            key="admin_wed_gen_btn",
+        ):
+            if not confirm_wed_gen:
+                st.warning("يرجى تفعيل مربع التأكيد أولاً.")
+            else:
+                with st.spinner("جاري حساب نمط الأربعاء والتواريخ الهجرية وإضافة الصفوف..."):
+                    try:
+                        added, s_iso, e_iso = portal_data.generate_next_wednesday_year_schedule(
+                            wed_sheet_id,
+                            start_wednesday_date=None,
+                            weeks_count=int(wed_weeks_to_add),
+                            reset_cycles=bool(reset_book_cycles),
+                        )
+                        if added > 0:
+                            st.session_state["admin_flash_success"] = (
+                                f"✅ تمت إضافة {added} أربعاءً بنجاح (من `{s_iso}` إلى `{e_iso}`) "
+                                "مع التواريخ الهجرية وتنبيهات رمضان والأعياد."
+                            )
+                        else:
+                            st.session_state["admin_flash_info"] = (
+                                "ℹ️ لم تُضف صفوف جديدة لأن التواريخ موجودة مسبقاً."
+                            )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"⚠️ فشل توليد جدول الأربعاء: {exc}")
+
+
+# ==========================================
+# 🔥 SECTION 3: CRUCIBLE ROSTER & OVERRIDES
 # ==========================================
 def _render_crucible_roster(sun_sheet_id, today_date_str):
     st.markdown("#### 🔥 إدارة حجوزات «بوتقة التعافي» (`Crucible_Bookings`)")
@@ -430,7 +740,7 @@ def _render_crucible_roster(sun_sheet_id, today_date_str):
 
 
 # ==========================================
-# ⚙️ SECTION 3: CRUCIBLE CONFIG & OVERRIDES
+# ⚙️ SECTION 4: CRUCIBLE CONFIG & OVERRIDES
 # ==========================================
 def _render_crucible_config_editor(sun_sheet_id):
     st.markdown("#### ⚙️ إعدادات «بوتقة التعافي» (`Crucible_Config`)")
@@ -567,25 +877,36 @@ def render(time_state, baghdad_tz):
     try:
         meetings_data = portal_data.get_meetings_data()
         sun_sheet_id = portal_data.get_sunday_sheet_id(meetings_data)
+        wed_sheet_id = portal_data.get_wednesday_sheet_id(meetings_data)
     except Exception as exc:
         st.error(f"⚠️ تعذر قراءة الملف الرئيسي: {exc}")
         return
 
-    if not sun_sheet_id:
-        st.error("⚠️ لم يتم العثور على Target Sheet ID لاجتماع الأحد في الملف الرئيسي.")
-        return
-
     section = st.radio(
         "اختر قسم الإدارة:",
-        options=["📅 جدول الأحد", "🔥 حجوزات البوتقة", "⚙️ إعدادات البوتقة"],
+        options=["📅 جدول الأربعاء", "📅 جدول الأحد", "🔥 حجوزات البوتقة", "⚙️ إعدادات البوتقة"],
         horizontal=True,
         key="admin_section_radio",
     )
 
     st.markdown("---")
-    if section == "📅 جدول الأحد":
+    if section == "📅 جدول الأربعاء":
+        if not wed_sheet_id:
+            st.error("⚠️ لم يتم العثور على Target Sheet ID لاجتماع الأربعاء في الملف الرئيسي.")
+            return
+        _render_wednesday_schedule_manager(wed_sheet_id, today_date_str)
+    elif section == "📅 جدول الأحد":
+        if not sun_sheet_id:
+            st.error("⚠️ لم يتم العثور على Target Sheet ID لاجتماع الأحد في الملف الرئيسي.")
+            return
         _render_schedule_manager(sun_sheet_id, today_date_str)
     elif section == "🔥 حجوزات البوتقة":
+        if not sun_sheet_id:
+            st.error("⚠️ لم يتم العثور على Target Sheet ID لاجتماع الأحد في الملف الرئيسي.")
+            return
         _render_crucible_roster(sun_sheet_id, today_date_str)
     else:
+        if not sun_sheet_id:
+            st.error("⚠️ لم يتم العثور على Target Sheet ID لاجتماع الأحد في الملف الرئيسي.")
+            return
         _render_crucible_config_editor(sun_sheet_id)
